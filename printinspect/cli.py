@@ -20,8 +20,9 @@ from .diff import DiffParams, detect
 from .imageio import imread, imwrite, load_any, save_rgb
 from .metrics import RunMetrics
 from .photo import flatten_illumination, substrate_mask
-from .report import render_heatmap, save_preview, save_region_crops, write_json
+from .report import render_heatmap, save_preview, save_region_crops, save_sheet_overview, write_json
 from .text import RefRenderer, TextParams, check_text, extract_words
+from .ups import crop_up, find_ups
 
 log = logging.getLogger("printinspect")
 
@@ -73,6 +74,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--photo", action="store_true",
                    help="handheld phone photo: implies --local-align --substrate-mask --flatten and "
                         "wider defaults (tolerance 10, blur 3, min-area 150, group 20)")
+    p.add_argument("--sheet", action="store_true",
+                   help="the scan is a full sheet with several ups of the design: find and check each one")
+    p.add_argument("--ups", type=int, default=None,
+                   help="with --sheet: how many ups the sheet should have (a different count fails the sheet)")
     p.add_argument("--no-text", action="store_true", help="skip the character-level text check")
     p.add_argument("--text-mass", type=float, default=TextParams.min_mass,
                    help="text check: min summed ink difference to flag, px² at 300 DPI (lower = more sensitive)")
@@ -159,78 +164,14 @@ def run(args: argparse.Namespace, argv_override: list[str] | None = None) -> int
                 ignore = cv2.resize(ignore, (ref.shape[1], ref.shape[0]), interpolation=cv2.INTER_NEAREST)
             ignore = np.where(ignore > 127, 255, 0).astype(np.uint8)
 
-        with m.stage("align"):
-            ref_sub = substrate_mask(ref) if (args.substrate_mask or args.flatten) else None
-            al = align(ref, scan, use_ecc=not args.no_ecc, use_local=args.local_align, ref_mask=ref_sub)
-        del scan
-        result["alignment"] = {
-            "homography": np.round(al.homography, 6).tolist(),
-            "coarse_inliers": al.coarse_inliers,
-            "ecc_correlation": al.ecc_score,
-            "local_max_px": al.local_max_px,
-        }
-
-        ref_cmp, scan_cmp, valid = ref, al.warped, al.valid_mask
-        if args.substrate_mask or args.flatten:
-            with m.stage("photo_prep"):
-                scan_sub = cv2.bitwise_and(substrate_mask(al.warped), al.valid_mask)
-                if args.substrate_mask:
-                    valid = cv2.bitwise_and(ref_sub, scan_sub)
-                if args.flatten:
-                    ref_cmp = flatten_illumination(ref, ref_sub)
-                    scan_cmp = flatten_illumination(al.warped, scan_sub)
-                del ref_sub, scan_sub
-        if args.save_aligned:
-            save_rgb(out_dir / "aligned_scan.png", al.warped)
-            save_rgb(out_dir / "reference.png", ref)
-
-        with m.stage("diff"):
-            dr = detect(ref_cmp, scan_cmp, valid, params, args.dpi, ignore)
-        del ref_cmp, scan_cmp
-
-        text_flags = []
-        if args.reference.suffix.lower() == ".pdf" and not args.no_text:
-            with m.stage("text"):
-                words = extract_words(args.reference, args.page)
-                if words:
-                    tp = TextParams(min_mass=args.text_mass, min_excess=args.text_excess,
-                                    tolerance_px=args.text_tol)
-                    renderer = RefRenderer(args.reference, args.page, args.dpi)
-                    try:
-                        tr = check_text(ref, al.warped, valid, words, args.dpi, tp, renderer)
-                    finally:
-                        renderer.close()
-                    text_flags = tr.flags
-                    result["text"] = {"words": tr.words, "flagged": len(tr.flags), "unchecked": tr.unchecked,
-                                      "params": vars(tp), "flags": [f.to_dict() | {"message": f.message}
-                                                                    for f in tr.flags]}
-                else:
-                    log.warning("reference PDF has no text layer (exported as outlines/image?): "
-                                "text check skipped")
-                    result["text"] = {"words": 0, "flagged": 0, "unchecked": [], "flags": [],
-                                      "warning": "no text layer in the reference PDF"}
-        del valid
-
-        with m.stage("render"):
-            heat = render_heatmap(ref, dr.de_map, dr.flag_mask, dr.regions, params.threshold_de, text_flags)
-            save_rgb(out_dir / "heatmap.png", heat)
-            save_preview(out_dir / "heatmap_preview.jpg", heat)
-            imwrite(out_dir / "flag_mask.png", dr.flag_mask)
-            if args.save_crops:
-                save_region_crops(out_dir / "crops", ref, al.warped, dr.regions)
-                save_region_crops(out_dir / "crops", ref, al.warped, text_flags, prefix="text")
-        del heat, al
-
-        status = "fail" if dr.regions or text_flags else "pass"
-        result["status"] = status
-        result["region_count"] = len(dr.regions) + len(text_flags)
-        result["regions"] = [r.to_dict() for r in dr.regions]
-        for r in dr.regions[:20]:
-            log.info("region %2d  at (%d,%d) %dx%d px  [%.1f,%.1f mm]  area %d  max ΔE %.1f",
-                     r.id, r.x, r.y, r.w, r.h, r.x_mm, r.y_mm, r.area_px, r.max_de)
-        for f in text_flags[:20]:
-            log.info("text %2d  at (%d,%d) %dx%d px  [%.1f,%.1f mm]  %s", f.id, f.x, f.y, f.w, f.h,
-                     f.x_mm, f.y_mm, f.message)
+        if args.sheet:
+            status = _inspect_sheet(ref, scan, ignore, args, params, out_dir, m, result)
+        else:
+            part = _inspect_one(ref, scan, ignore, args, params, out_dir, m)
+            del scan
+            status = part.pop("status")
+            result.update(part)
+            result["status"] = status
         code = 1 if status == "fail" else 0
     except (AlignmentError, ValueError, OSError) as e:
         log.error("%s", e)
@@ -249,3 +190,138 @@ def run(args: argparse.Namespace, argv_override: list[str] | None = None) -> int
 
 def main(argv: list[str] | None = None) -> int:
     return run(build_parser().parse_args(argv), argv)
+
+
+def _inspect_one(ref: np.ndarray, scan: np.ndarray, ignore: np.ndarray | None, args: argparse.Namespace,
+                 params: DiffParams, out_dir: Path, m: RunMetrics, prefix: str = "", label: str = "") -> dict:
+    """Align one up to the design and run the whole-image diff + text check on it.
+
+    Writes <prefix>heatmap.png / <prefix>heatmap_preview.jpg / crops/<prefix>*.jpg and
+    returns this up's part of result.json (status, alignment, regions, text)."""
+    out: dict = {}
+    with m.stage(f"{prefix}align"):
+        ref_sub = substrate_mask(ref) if (args.substrate_mask or args.flatten) else None
+        al = align(ref, scan, use_ecc=not args.no_ecc, use_local=args.local_align, ref_mask=ref_sub)
+    out["alignment"] = {
+        "homography": np.round(al.homography, 6).tolist(),
+        "coarse_inliers": al.coarse_inliers,
+        "ecc_correlation": al.ecc_score,
+        "local_max_px": al.local_max_px,
+    }
+
+    ref_cmp, scan_cmp, valid = ref, al.warped, al.valid_mask
+    if args.substrate_mask or args.flatten:
+        with m.stage(f"{prefix}photo_prep"):
+            scan_sub = cv2.bitwise_and(substrate_mask(al.warped), al.valid_mask)
+            if args.substrate_mask:
+                valid = cv2.bitwise_and(ref_sub, scan_sub)
+            if args.flatten:
+                ref_cmp = flatten_illumination(ref, ref_sub)
+                scan_cmp = flatten_illumination(al.warped, scan_sub)
+            del ref_sub, scan_sub
+    if args.save_aligned:
+        save_rgb(out_dir / f"{prefix}aligned_scan.png", al.warped)
+        save_rgb(out_dir / "reference.png", ref)
+
+    with m.stage(f"{prefix}diff"):
+        dr = detect(ref_cmp, scan_cmp, valid, params, args.dpi, ignore)
+    del ref_cmp, scan_cmp
+
+    text_flags = []
+    if args.reference.suffix.lower() == ".pdf" and not args.no_text:
+        with m.stage(f"{prefix}text"):
+            words = extract_words(args.reference, args.page)
+            if words:
+                tp = TextParams(min_mass=args.text_mass, min_excess=args.text_excess,
+                                tolerance_px=args.text_tol)
+                renderer = RefRenderer(args.reference, args.page, args.dpi)
+                try:
+                    tr = check_text(ref, al.warped, valid, words, args.dpi, tp, renderer)
+                finally:
+                    renderer.close()
+                text_flags = tr.flags
+                out["text"] = {"words": tr.words, "flagged": len(tr.flags), "unchecked": tr.unchecked,
+                               "params": vars(tp),
+                               "flags": [f.to_dict() | {"message": f.message, "label": f"{label}T{f.id}",
+                                                        "crop": f"crops/{prefix}text_{f.id}.jpg"}
+                                         for f in tr.flags]}
+            else:
+                log.warning("reference PDF has no text layer (exported as outlines/image?): "
+                            "text check skipped")
+                out["text"] = {"words": 0, "flagged": 0, "unchecked": [], "flags": [],
+                               "warning": "no text layer in the reference PDF"}
+    del valid
+
+    with m.stage(f"{prefix}render"):
+        heat = render_heatmap(ref, dr.de_map, dr.flag_mask, dr.regions, params.threshold_de, text_flags)
+        save_rgb(out_dir / f"{prefix}heatmap.png", heat)
+        save_preview(out_dir / f"{prefix}heatmap_preview.jpg", heat)
+        imwrite(out_dir / f"{prefix}flag_mask.png", dr.flag_mask)
+        if args.save_crops:
+            save_region_crops(out_dir / "crops", ref, al.warped, dr.regions, prefix=f"{prefix}region")
+            save_region_crops(out_dir / "crops", ref, al.warped, text_flags, prefix=f"{prefix}text")
+    del heat, al
+
+    out["status"] = "fail" if dr.regions or text_flags else "pass"
+    out["region_count"] = len(dr.regions) + len(text_flags)
+    out["regions"] = [r.to_dict() | {"label": f"{label}#{r.id}", "crop": f"crops/{prefix}region_{r.id}.jpg"}
+                      for r in dr.regions]
+    for r in dr.regions[:20]:
+        log.info("%sregion %2d  at (%d,%d) %dx%d px  [%.1f,%.1f mm]  area %d  max ΔE %.1f",
+                 label, r.id, r.x, r.y, r.w, r.h, r.x_mm, r.y_mm, r.area_px, r.max_de)
+    for f in text_flags[:20]:
+        log.info("%stext %2d  at (%d,%d) %dx%d px  [%.1f,%.1f mm]  %s", label, f.id, f.x, f.y, f.w, f.h,
+                 f.x_mm, f.y_mm, f.message)
+    return out
+
+
+def _inspect_sheet(ref: np.ndarray, sheet: np.ndarray, ignore: np.ndarray | None, args: argparse.Namespace,
+                   params: DiffParams, out_dir: Path, m: RunMetrics, result: dict) -> str:
+    """Find every up on the sheet and inspect each one; fills result, returns the sheet status."""
+    with m.stage("find_ups"):
+        ups = find_ups(ref, sheet)
+    if not ups:
+        raise ValueError("no copy of the design found on the sheet (wrong design, or not a full-sheet scan?)")
+    sheet_info: dict = {"expected_ups": args.ups, "found_ups": len(ups), "ups": []}
+    regions: list[dict] = []
+    text: dict = {"words": 0, "flagged": 0, "unchecked": [], "flags": []}
+    for up in ups:
+        prefix, label = f"up{up.index}_", f"Up {up.index} · "
+        entry = up.to_dict()
+        try:
+            part = _inspect_one(ref, crop_up(sheet, up), ignore, args, params, out_dir, m, prefix, label)
+        except AlignmentError as e:  # this up can't be checked: the sheet fails, the others still run
+            log.error("up %d: %s", up.index, e)
+            entry.update(status="error", error=str(e), region_count=None)
+            sheet_info["ups"].append(entry)
+            continue
+        entry.update(status=part["status"], region_count=part["region_count"],
+                     heatmap=f"{prefix}heatmap_preview.jpg", alignment=part["alignment"])
+        sheet_info["ups"].append(entry)
+        regions += [r | {"up": up.index} for r in part["regions"]]
+        if "text" in part:
+            tp = part["text"]
+            text["words"] = tp["words"]
+            text["flags"] += [f | {"up": up.index} for f in tp["flags"]]
+            text["unchecked"] += [f"up {up.index}: {w}" for w in tp["unchecked"]]
+            if "warning" in tp:
+                text["warning"] = tp["warning"]
+    text["flagged"] = len(text["flags"])
+
+    problems = []
+    if args.ups is not None and len(ups) != args.ups:
+        problems.append(f"expected {args.ups} ups on the sheet, found {len(ups)}")
+    bad = [u["index"] for u in sheet_info["ups"] if u["status"] == "error"]
+    if bad:
+        problems.append("could not align up " + ", ".join(map(str, bad)))
+    sheet_info["problems"] = problems
+    for pr in problems:
+        log.error("sheet: %s", pr)
+
+    with m.stage("render_sheet"):
+        save_sheet_overview(out_dir, sheet, sheet_info["ups"])
+    result.update(sheet=sheet_info, regions=regions, text=text,
+                  region_count=len(regions) + len(text["flags"]))
+    status = "fail" if problems or any(u["status"] != "pass" for u in sheet_info["ups"]) else "pass"
+    result["status"] = status
+    return status

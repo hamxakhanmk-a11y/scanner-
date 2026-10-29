@@ -91,3 +91,24 @@ def test_pdf_as_second_file(client: TestClient, samples: Path) -> None:
     page = client.get(f"/jobs/{job_id}").text
     assert "No differences found" in page
     assert "PDF vs PDF mode" in page
+
+
+def test_sheet_job_shows_each_up(client: TestClient, samples: Path, tmp_path: Path) -> None:
+    import cv2
+    import numpy as np
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import make_sample
+    from printinspect.imageio import imwrite, rasterize_pdf
+
+    make_sample.make_pdf(tmp_path / "bad.pdf", defects=True)
+    good, bad = rasterize_pdf(samples / "reference.pdf", 300), rasterize_pdf(tmp_path / "bad.pdf", 300)
+    gap = np.full((good.shape[0], 40, 3), 255, np.uint8)
+    imwrite(tmp_path / "sheet.png", cv2.cvtColor(make_sample.simulate_scan(np.hstack([good, gap, bad]), 5),
+                                                  cv2.COLOR_RGB2BGR))
+    job_id = _submit(client, samples / "reference.pdf", tmp_path / "sheet.png", layout="sheet", ups="2")
+    _wait(client, job_id, timeout=240)
+    page = client.get(f"/jobs/{job_id}").text
+    assert "Ups on the sheet" in page and "Found 2 ups (expected 2)" in page
+    assert "Up 2 · T1" in page and "Up 1 · T" not in page
+    assert client.get(f"/jobs/{job_id}/out/crops/up2_text_1.jpg").status_code == 200

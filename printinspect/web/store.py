@@ -58,7 +58,9 @@ class Job:
         if self.settings.get("mode") == "photo":
             return "photo"
         both_pdf = all(n.lower().endswith(".pdf") for n in (self.ref_name, self.scan_name))
-        return "PDF vs PDF" if both_pdf else "scanner"
+        if both_pdf:
+            return "PDF vs PDF"
+        return "scanner, full sheet" if self.settings.get("sheet") else "scanner"
 
 
 class Store:

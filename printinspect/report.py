@@ -86,3 +86,23 @@ def save_region_crops(out_dir: Path, ref_rgb: np.ndarray, scan_rgb: np.ndarray, 
         tile = np.hstack([panels[0], gap, panels[1]])
         imwrite(out_dir / f"{prefix}_{r.id}.jpg", cv2.cvtColor(tile, cv2.COLOR_RGB2BGR),
                     [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+
+def save_sheet_overview(out_dir: Path, sheet_rgb: np.ndarray, ups: list[dict], max_side: int = 4000) -> None:
+    """Whole sheet, downscaled, with each up boxed (green pass / red fail) and numbered.
+    Written as heatmap.png + heatmap_preview.jpg so the job page shows it like a single up."""
+    h, w = sheet_rgb.shape[:2]
+    s = min(1.0, max_side / max(h, w))
+    img = cv2.resize(sheet_rgb, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA) if s < 1 \
+        else sheet_rgb.copy()
+    t = max(2, round(max(img.shape[:2]) / 500))
+    for u in ups:
+        col = (0, 160, 60) if u["status"] == "pass" else (220, 0, 0)
+        x0, y0 = round(u["x"] * s), round(u["y"] * s)
+        x1, y1 = round((u["x"] + u["w"]) * s), round((u["y"] + u["h"]) * s)
+        cv2.rectangle(img, (x0, y0), (x1, y1), col, t)
+        label = f"{u['index']}" + ("" if u["status"] == "pass" else " FAIL" if u["status"] == "fail" else " ERROR")
+        cv2.putText(img, label, (x0 + 3 * t, y0 + 12 * t), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * t, col, t, cv2.LINE_AA)
+    save_rgb_png = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+    imwrite(out_dir / "heatmap.png", save_rgb_png)
+    save_preview(out_dir / "heatmap_preview.jpg", img)

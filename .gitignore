@@ -6,3 +6,4 @@ bench/
 runs/
 .pytest_cache/
 bench_text/
+.claude/

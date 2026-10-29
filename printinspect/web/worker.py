@@ -32,6 +32,10 @@ def build_command(store: Store, job_id: str) -> list[str]:
            "--dpi", str(s.get("dpi", 300))]
     if s.get("mode") == "photo":
         cmd.append("--photo")
+    if s.get("sheet"):
+        cmd.append("--sheet")
+        if s.get("ups"):
+            cmd += ["--ups", str(s["ups"])]
     for key, flag in (("threshold", "--threshold"), ("min_area", "--min-area")):
         if s.get(key) is not None:
             cmd += [flag, str(s[key])]

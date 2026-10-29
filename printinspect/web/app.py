@@ -79,9 +79,12 @@ def create_app(data_dir: Path, start_worker: bool = True) -> FastAPI:
             shutil.copyfileobj(upload.file, f, length=1024 * 1024)
         return name, dest.name
 
-    def _settings(mode: str, page: str, dpi: str, threshold: str, min_area: str, scan_page: str = "1") -> dict:
+    def _settings(mode: str, page: str, dpi: str, threshold: str, min_area: str, scan_page: str = "1",
+                  layout: str = "single", ups: str = "") -> dict:
         if mode not in ("scanner", "photo"):
             raise HTTPException(400, "mode must be scanner or photo")
+        if layout not in ("single", "sheet"):
+            raise HTTPException(400, "layout must be single or sheet")
         page_n = _optional_number(page, int) or 1
         return {
             "mode": mode,
@@ -90,6 +93,8 @@ def create_app(data_dir: Path, start_worker: bool = True) -> FastAPI:
             "dpi": _optional_number(dpi, int) or 300,
             "threshold": _optional_number(threshold, float),
             "min_area": _optional_number(min_area, int),
+            "sheet": layout == "sheet",
+            "ups": _optional_number(ups, int) if layout == "sheet" else None,
         }
 
     @app.get("/", response_class=HTMLResponse)
@@ -112,8 +117,10 @@ def create_app(data_dir: Path, start_worker: bool = True) -> FastAPI:
         threshold: str = Form(""),
         min_area: str = Form(""),
         scan_page: str = Form("1"),
+        layout: str = Form("single"),
+        ups: str = Form(""),
     ):
-        settings = _settings(mode, page, dpi, threshold, min_area, scan_page)
+        settings = _settings(mode, page, dpi, threshold, min_area, scan_page, layout, ups)
         job_id = store.new_id()
         d = store.job_dir(job_id)
         d.mkdir(parents=True)
@@ -132,9 +139,10 @@ def create_app(data_dir: Path, start_worker: bool = True) -> FastAPI:
 
     @app.post("/jobs/{job_id}/rerun")
     def rerun_job(job_id: str, mode: str = Form("scanner"), page: str = Form("1"), dpi: str = Form("300"),
-                  threshold: str = Form(""), min_area: str = Form(""), scan_page: str = Form("1")):
+                  threshold: str = Form(""), min_area: str = Form(""), scan_page: str = Form("1"),
+                  layout: str = Form("single"), ups: str = Form("")):
         src = _get_job(job_id)
-        settings = _settings(mode, page, dpi, threshold, min_area, scan_page)
+        settings = _settings(mode, page, dpi, threshold, min_area, scan_page, layout, ups)
         new_id = store.new_id()
         d = store.job_dir(new_id)
         d.mkdir(parents=True)

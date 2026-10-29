@@ -142,3 +142,53 @@ def test_pdf_vs_pdf_catches_content_and_colour(pdf_pair: Path, tmp_path: Path) -
     # colour-shifted red panel is at roughly x 83-833, y 1042-1292 (300 dpi)
     assert any(r["x"] < 833 and r["x"] + r["w"] > 83 and r["y"] < 1292 and r["y"] + r["h"] > 1042
                for r in res["regions"])
+
+
+@pytest.fixture(scope="module")
+def sheet(tmp_path_factory, samples: Path) -> Path:
+    """2 x 3 ups, second row head-to-head (180°), up 5 printed from the defective artwork."""
+    import cv2
+    import numpy as np
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import make_sample
+    from printinspect.imageio import imwrite, rasterize_pdf
+
+    out = tmp_path_factory.mktemp("sheet")
+    make_sample.make_pdf(out / "bad.pdf", defects=True)
+    good = rasterize_pdf(samples / "reference.pdf", 300)
+    bad = rasterize_pdf(out / "bad.pdf", 300)
+    h, w = good.shape[:2]
+    gut = 36
+    for name, bad_index in (("sheet_clean.png", None), ("sheet_defect.png", 5)):
+        canvas = np.full((2 * h + 3 * gut, 3 * w + 4 * gut, 3), 255, np.uint8)
+        for i in range(6):
+            r, c = divmod(i, 3)
+            art = bad if i + 1 == bad_index else good
+            if r == 1:
+                art = cv2.rotate(art, cv2.ROTATE_180)
+            y, x = gut + r * (h + gut), gut + c * (w + gut)
+            canvas[y:y + h, x:x + w] = art
+        imwrite(out / name, cv2.cvtColor(make_sample.simulate_scan(canvas, 4), cv2.COLOR_RGB2BGR))
+    return out
+
+
+def test_sheet_finds_every_up_and_fails_only_the_bad_one(samples: Path, sheet: Path, tmp_path: Path) -> None:
+    code = main([str(samples / "reference.pdf"), str(sheet / "sheet_defect.png"), "-o", str(tmp_path),
+                 "--sheet", "--ups", "6"])
+    res = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert code == 1
+    ups = res["sheet"]["ups"]
+    assert len(ups) == 6 and not res["sheet"]["problems"]
+    assert [u["rotation"] for u in ups] == [0, 0, 0, 180, 180, 180]
+    assert [u["index"] for u in ups if u["status"] != "pass"] == [5]
+    assert {(f["up"], f["word"]) for f in res["text"]["flags"]} == {(5, "Cream"), (5, "120")}
+    assert (tmp_path / "heatmap_preview.jpg").exists() and (tmp_path / "up5_heatmap_preview.jpg").exists()
+
+
+def test_sheet_clean_passes_and_wrong_up_count_fails(samples: Path, sheet: Path, tmp_path: Path) -> None:
+    ref, scan = str(samples / "reference.pdf"), str(sheet / "sheet_clean.png")
+    assert main([ref, scan, "-o", str(tmp_path / "a"), "--sheet", "--ups", "6"]) == 0
+    assert main([ref, scan, "-o", str(tmp_path / "b"), "--sheet", "--ups", "8"]) == 1
+    res = json.loads((tmp_path / "b" / "result.json").read_text(encoding="utf-8"))
+    assert res["sheet"]["problems"] == ["expected 8 ups on the sheet, found 6"]

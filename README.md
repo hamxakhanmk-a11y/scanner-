@@ -60,6 +60,45 @@ Outputs in the run directory:
    symmetric *tolerance-band* ΔE (each image vs. the other's ±r px min/max envelope, so edge
    misregistration ≤ r px doesn't fire) → threshold → open/close → connected components ≥ min area.
 
+## Text check (v0.2)
+
+When the design is a PDF **with live text** (CorelDRAW: export text as text, not curves),
+every word is checked character by character against the print (`printinspect/text.py`):
+the word is re-registered locally (template match + bounded ECC affine), the expected print
+is predicted from a 4x-supersampled render of the PDF (fitted blur + tone curve), and missing /
+extra ink is summed over a small radius. Each flag names the word and the characters, e.g.
+`"120": character "2" printed differently`. Words the scan doesn't cover are listed as
+unchecked; a PDF without a text layer is reported, never silently passed.
+
+Options: `--text-mass` (default 0.4; lower = more sensitive), `--text-tol`, `--text-excess`,
+`--no-text`.
+
+### Full sheets
+
+`--sheet` finds every up of the one-carton design on a full-sheet scan (any of the four
+orientations), checks each one, and draws a sheet overview. `--ups N` fails the sheet when a
+different number of ups is found. In the web app: **What was scanned → Full sheet**.
+
+### Planted-defect benchmark
+
+```sh
+.venv/Scripts/python scripts/bench_text.py --dpi 600 --out bench_text/d600
+```
+
+Plants text errors (changed digit/letter, missing decimal point, missing character, voids,
+scratches, ink spots) into English, Russian and Urdu lines at 5–10 pt, "scans" them, and
+reports the detection rate per defect type and font size. Results on the synthetic scans
+(not yet validated on real scans):
+
+| | 300 DPI | 600 DPI |
+|---|---|---|
+| Changed digit / letter, missing decimal point, missing character (5–10 pt) | 100% | 100% |
+| Void / scratch / spot ≥ 0.2 mm | 100% | 100% |
+| 0.12 mm: void / spot / scratch | 0% / 77% / 100% | 100% / 100% / 100% |
+| 0.08 mm: void / spot / scratch | 0% / 80% / 83% | 0% / 90% / 93% |
+| False alarms on a clean sheet | 2 | 0 |
+| Original app (scanner defaults, before v0.2) | 5% overall | – |
+
 ## Testing
 
 ```sh

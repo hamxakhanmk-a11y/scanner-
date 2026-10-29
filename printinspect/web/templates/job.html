@@ -14,7 +14,7 @@
   <dl class="facts">
     <div><dt>Design</dt><dd><a href="/jobs/{{ job.id }}/input/reference">{{ job.ref_name }}</a></dd></div>
     <div><dt>{{ "Compared PDF" if job.display_mode == "PDF vs PDF" else "Scan" }}</dt><dd><a href="/jobs/{{ job.id }}/input/scan">{{ job.scan_name }}</a></dd></div>
-    {% if job.region_count is not none %}<div><dt>Flagged regions</dt><dd>{{ job.region_count }}</dd></div>{% endif %}
+    {% if job.region_count is not none %}<div><dt>Flags</dt><dd>{{ job.region_count }}</dd></div>{% endif %}
     {% if job.seconds is not none %}<div><dt>Time</dt><dd>{{ "%.1f" | format(job.seconds) }} s</dd></div>{% endif %}
     {% if job.peak_mb is not none %}<div><dt>Peak memory</dt><dd>{{ "%.1f" | format(job.peak_mb / 1024) }} GB</dd></div>{% endif %}
   </dl>
@@ -51,6 +51,31 @@
   </section>
   {% endif %}
 
+  {% if result.sheet %}
+  <section class="card">
+    <h2>Ups on the sheet</h2>
+    {% if result.sheet.problems %}
+    <div class="card error"><strong>Sheet problem:</strong> {{ result.sheet.problems | join("; ") }}</div>
+    {% endif %}
+    <p class="muted small">Found {{ result.sheet.found_ups }} up{{ "" if result.sheet.found_ups == 1 else "s" }}{% if result.sheet.expected_ups %} (expected {{ result.sheet.expected_ups }}){% endif %}, numbered row by row from the top left.</p>
+    <table class="jobs">
+      <thead><tr><th>Up</th><th>Result</th><th>Printed</th><th class="num">Flags</th><th>Match</th><th></th></tr></thead>
+      <tbody>
+      {% for u in result.sheet.ups %}
+        <tr>
+          <td>{{ u.index }}</td>
+          <td><span class="badge badge-{{ u.status }}">{{ u.status }}</span>{% if u.error %} <span class="muted small">{{ u.error }}</span>{% endif %}</td>
+          <td class="muted">{{ "upright" if u.rotation == 0 else "turned " ~ u.rotation ~ "°" }}</td>
+          <td class="num">{{ u.region_count if u.region_count is not none else "–" }}</td>
+          <td class="muted">{{ "%.2f" | format(u.score) }}</td>
+          <td>{% if u.heatmap %}<a class="small" href="/jobs/{{ job.id }}/out/{{ u.heatmap }}" target="_blank">heatmap ↗</a>{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+  {% endif %}
+
   {% if result.text and result.text.warning %}
   <section class="card error">
     <h2>Text was not checked</h2>
@@ -66,13 +91,13 @@
   {% if result.text and result.text.flags %}
   <section class="card">
     <h2>Text errors</h2>
-    <p class="muted small">Each word of the design's text was compared character by character with the print. {{ result.text.words }} words checked.</p>
+    <p class="muted small">Each word of the design's text was compared character by character with the print. {{ result.text.words }} words checked{% if result.sheet %} on each up{% endif %}. The word named is the design's; the crop shows design (left) and print (right).</p>
     <div class="regions">
       {% for f in result.text.flags[:100] %}
       <figure class="region">
-        <img src="/jobs/{{ job.id }}/out/crops/text_{{ f.id }}.jpg" alt="Text error T{{ f.id }}" loading="lazy">
+        <img src="/jobs/{{ job.id }}/out/{{ f.crop or ('crops/text_' ~ f.id ~ '.jpg') }}" alt="Text error {{ f.label or f.id }}" loading="lazy">
         <figcaption>
-          <span class="region-id">T{{ f.id }}</span>
+          <span class="region-id">{{ f.label or ("T" ~ f.id) }}</span>
           <span>{{ f.message }}</span>
           <span class="muted" dir="auto">Line: {{ f.line[:90] }}{% if f.line | length > 90 %}…{% endif %}</span>
           <span class="muted">at {{ "%.1f" | format(f.x_mm) }}, {{ "%.1f" | format(f.y_mm) }} mm</span>
@@ -86,7 +111,7 @@
 
   <section class="card">
     <div class="section-head">
-      <h2>Heatmap</h2>
+      <h2>{{ "Sheet overview" if result.sheet else "Heatmap" }}</h2>
       <a class="small" href="/jobs/{{ job.id }}/out/heatmap.png" target="_blank">Open full resolution ↗</a>
     </div>
     <a href="/jobs/{{ job.id }}/out/heatmap.png" target="_blank">
@@ -100,9 +125,9 @@
     <div class="regions">
       {% for r in result.regions[:100] %}
       <figure class="region">
-        <img src="/jobs/{{ job.id }}/out/crops/region_{{ r.id }}.jpg" alt="Region {{ r.id }}" loading="lazy">
+        <img src="/jobs/{{ job.id }}/out/{{ r.crop or ('crops/region_' ~ r.id ~ '.jpg') }}" alt="Region {{ r.label or r.id }}" loading="lazy">
         <figcaption>
-          <span class="region-id">#{{ r.id }}</span>
+          <span class="region-id">{{ r.label or ("#" ~ r.id) }}</span>
           <span>at {{ "%.1f" | format(r.x_mm) }}, {{ "%.1f" | format(r.y_mm) }} mm</span>
           <span class="muted">{{ "%.1f" | format(r.w_mm) }} × {{ "%.1f" | format(r.h_mm) }} mm</span>
           <span class="muted">ΔE {{ "%.0f" | format(r.max_de) }}</span>
