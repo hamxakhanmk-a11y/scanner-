@@ -13,8 +13,9 @@ from .imageio import imwrite
 
 
 def render_heatmap(ref_rgb: np.ndarray, de_map: np.ndarray, flag_mask: np.ndarray,
-                   regions: list[Region], threshold_de: float) -> np.ndarray:
-    """Reference in light gray, ΔE as a colormap, flagged regions boxed and numbered."""
+                   regions: list[Region], threshold_de: float, text_flags: list | None = None) -> np.ndarray:
+    """Reference in light gray, ΔE as a colormap, flagged regions boxed and numbered.
+    Text-check flags are boxed in magenta and labelled T<id>."""
     # Built in row strips: full-sheet float intermediates would be ~1 GB each.
     out = np.empty_like(ref_rgb)
     scale_de = 255.0 / (2.0 * threshold_de)
@@ -37,6 +38,10 @@ def render_heatmap(ref_rgb: np.ndarray, de_map: np.ndarray, flag_mask: np.ndarra
         cv2.rectangle(out, (r.x - pad, r.y - pad), (r.x + r.w + pad, r.y + r.h + pad), (255, 0, 0), 2 * scale)
         cv2.putText(out, str(r.id), (r.x - pad, max(0, r.y - 2 * pad)), cv2.FONT_HERSHEY_SIMPLEX,
                     0.6 * scale, (255, 0, 0), 2 * scale, cv2.LINE_AA)
+    for f in text_flags or []:
+        cv2.rectangle(out, (f.x - pad, f.y - pad), (f.x + f.w + pad, f.y + f.h + pad), (220, 0, 220), 2 * scale)
+        cv2.putText(out, f"T{f.id}", (f.x + f.w + pad, max(0, f.y - pad)), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6 * scale, (220, 0, 220), 2 * scale, cv2.LINE_AA)
     return out
 
 
@@ -53,13 +58,13 @@ def save_preview(path: Path, rgb: np.ndarray, max_side: int = 2400, quality: int
     imwrite(path, cv2.cvtColor(img, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, quality])
 
 
-def save_region_crops(out_dir: Path, ref_rgb: np.ndarray, scan_rgb: np.ndarray, regions: list[Region],
-                      max_regions: int = 100, size: int = 360) -> None:
-    """For each region write crops/region_<id>.jpg: reference | aligned scan, region boxed."""
+def save_region_crops(out_dir: Path, ref_rgb: np.ndarray, scan_rgb: np.ndarray, regions: list,
+                      max_regions: int = 100, size: int = 360, prefix: str = "region") -> None:
+    """For each region write crops/<prefix>_<id>.jpg: reference | aligned scan, region boxed."""
     out_dir.mkdir(parents=True, exist_ok=True)
     h, w = ref_rgb.shape[:2]
     for r in regions[:max_regions]:
-        half = max(80, round(max(r.w, r.h) * 0.75))
+        half = max(60 if prefix == "text" else 80, round(max(r.w, r.h) * 0.75))
         cx, cy = r.x + r.w // 2, r.y + r.h // 2
         x0, y0 = max(0, cx - half), max(0, cy - half)
         x1, y1 = min(w, cx + half), min(h, cy + half)
@@ -79,5 +84,5 @@ def save_region_crops(out_dir: Path, ref_rgb: np.ndarray, scan_rgb: np.ndarray, 
                   for p in panels]
         gap = np.full((ph, 8, 3), 255, np.uint8)
         tile = np.hstack([panels[0], gap, panels[1]])
-        imwrite(out_dir / f"region_{r.id}.jpg", cv2.cvtColor(tile, cv2.COLOR_RGB2BGR),
+        imwrite(out_dir / f"{prefix}_{r.id}.jpg", cv2.cvtColor(tile, cv2.COLOR_RGB2BGR),
                     [cv2.IMWRITE_JPEG_QUALITY, 90])

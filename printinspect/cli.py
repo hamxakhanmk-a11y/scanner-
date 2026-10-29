@@ -21,6 +21,7 @@ from .imageio import imread, imwrite, load_any, save_rgb
 from .metrics import RunMetrics
 from .photo import flatten_illumination, substrate_mask
 from .report import render_heatmap, save_preview, save_region_crops, write_json
+from .text import TextParams, check_text, extract_words
 
 log = logging.getLogger("printinspect")
 
@@ -72,6 +73,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--photo", action="store_true",
                    help="handheld phone photo: implies --local-align --substrate-mask --flatten and "
                         "wider defaults (tolerance 10, blur 3, min-area 150, group 20)")
+    p.add_argument("--no-text", action="store_true", help="skip the character-level text check")
+    p.add_argument("--text-mass", type=float, default=TextParams.min_mass,
+                   help="text check: min summed ink difference to flag, px² at 300 DPI (lower = more sensitive)")
+    p.add_argument("--text-excess", type=float, default=TextParams.min_excess,
+                   help="text check: per-pixel ink-coverage noise floor, 0..1")
+    p.add_argument("--text-tol", type=float, default=TextParams.tolerance_px,
+                   help="text check: allowed residual edge shift after word re-registration, px")
     p.add_argument("--save-aligned", action="store_true", help="also write the aligned scan + reference")
     p.add_argument("--save-crops", action="store_true",
                    help="write crops/region_<id>.jpg (reference | scan) for each flagged region")
@@ -177,25 +185,48 @@ def run(args: argparse.Namespace, argv_override: list[str] | None = None) -> int
 
         with m.stage("diff"):
             dr = detect(ref_cmp, scan_cmp, valid, params, args.dpi, ignore)
-        del ref_cmp, scan_cmp, valid
+        del ref_cmp, scan_cmp
+
+        text_flags = []
+        if args.reference.suffix.lower() == ".pdf" and not args.no_text:
+            with m.stage("text"):
+                words = extract_words(args.reference, args.page)
+                if words:
+                    tp = TextParams(min_mass=args.text_mass, min_excess=args.text_excess,
+                                    tolerance_px=args.text_tol)
+                    tr = check_text(ref, al.warped, valid, words, args.dpi, tp)
+                    text_flags = tr.flags
+                    result["text"] = {"words": tr.words, "flagged": len(tr.flags), "unchecked": tr.unchecked,
+                                      "params": vars(tp), "flags": [f.to_dict() | {"message": f.message}
+                                                                    for f in tr.flags]}
+                else:
+                    log.warning("reference PDF has no text layer (exported as outlines/image?): "
+                                "text check skipped")
+                    result["text"] = {"words": 0, "flagged": 0, "unchecked": [], "flags": [],
+                                      "warning": "no text layer in the reference PDF"}
+        del valid
 
         with m.stage("render"):
-            heat = render_heatmap(ref, dr.de_map, dr.flag_mask, dr.regions, params.threshold_de)
+            heat = render_heatmap(ref, dr.de_map, dr.flag_mask, dr.regions, params.threshold_de, text_flags)
             save_rgb(out_dir / "heatmap.png", heat)
             save_preview(out_dir / "heatmap_preview.jpg", heat)
             imwrite(out_dir / "flag_mask.png", dr.flag_mask)
             if args.save_crops:
                 save_region_crops(out_dir / "crops", ref, al.warped, dr.regions)
+                save_region_crops(out_dir / "crops", ref, al.warped, text_flags, prefix="text")
         del heat, al
 
-        status = "fail" if dr.regions else "pass"
+        status = "fail" if dr.regions or text_flags else "pass"
         result["status"] = status
-        result["region_count"] = len(dr.regions)
+        result["region_count"] = len(dr.regions) + len(text_flags)
         result["regions"] = [r.to_dict() for r in dr.regions]
         for r in dr.regions[:20]:
             log.info("region %2d  at (%d,%d) %dx%d px  [%.1f,%.1f mm]  area %d  max ΔE %.1f",
                      r.id, r.x, r.y, r.w, r.h, r.x_mm, r.y_mm, r.area_px, r.max_de)
-        code = 1 if dr.regions else 0
+        for f in text_flags[:20]:
+            log.info("text %2d  at (%d,%d) %dx%d px  [%.1f,%.1f mm]  %s", f.id, f.x, f.y, f.w, f.h,
+                     f.x_mm, f.y_mm, f.message)
+        code = 1 if status == "fail" else 0
     except (AlignmentError, ValueError, OSError) as e:
         log.error("%s", e)
         result["status"] = "error"
