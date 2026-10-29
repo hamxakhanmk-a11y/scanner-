@@ -58,7 +58,7 @@ class Word:
 @dataclass
 class TextFlag:
     id: int
-    kind: str          # "missing ink" | "extra ink" | "word mismatch"
+    kind: str          # "missing ink" | "extra ink" | "changed shape" | "word mismatch"
     word: str
     chars: str         # characters the blob touches ("" = between characters)
     line: str
@@ -78,6 +78,8 @@ class TextFlag:
     def message(self) -> str:
         if self.kind == "word mismatch":
             return f'Word "{self.word}" does not match the design'
+        if self.kind == "changed shape":
+            return f'"{self.word}": character{"s" if len(self.chars) > 1 else ""} "{self.chars}" printed differently'
         where = f' at "{self.chars}"' if self.chars else ""
         return f'{self.kind.capitalize()} in "{self.word}"{where}'
 
@@ -134,6 +136,22 @@ def _subpixel(res: np.ndarray, x: int, y: int) -> tuple[float, float]:
     return x + dx, y + dy
 
 
+def _refine_affine(R: np.ndarray, S_big: np.ndarray, M0: np.ndarray) -> np.ndarray:
+    """ECC affine refinement of the word's translation M0 (maps window px -> S_big px).
+
+    Long words (brand names, 20-40 pt) see paper stretch and slight rotation within the
+    word; a pure shift leaves sub-pixel residue along every long edge. The affine is
+    bounded (scale/shear within 1%), so it can't reshape a glyph to hide a defect."""
+    try:
+        _, M = cv2.findTransformECC(R, S_big, M0.copy(), cv2.MOTION_AFFINE,
+                                    (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 1e-5), None, 3)
+    except cv2.error:
+        return M0
+    if np.abs(M[:, :2] - np.eye(2)).max() > 0.01 or np.abs(M[:, 2] - M0[:, 2]).max() > 1.5:
+        return M0
+    return M
+
+
 def _coverage(img: np.ndarray, paper: float, ink: float) -> np.ndarray:
     d = paper - ink
     if abs(d) < 1e-3:
@@ -141,8 +159,35 @@ def _coverage(img: np.ndarray, paper: float, ink: float) -> np.ndarray:
     return np.clip((paper - img) / d, -0.5, 1.5).astype(np.float32)
 
 
+class RefRenderer:
+    """Renders reference windows straight from the PDF, supersampled and averaged down.
+
+    A direct render snaps glyph stems to the pixel grid (up to a full grey step at an
+    edge), which a printed scan never does; area-averaging a 4x render gives the true
+    ink coverage per pixel. Uses one cached display list, so per-word renders are cheap."""
+
+    def __init__(self, pdf_path: Path, page_no: int, dpi: int, factor: int = 4) -> None:
+        self.doc = pymupdf.open(pdf_path)
+        page = self.doc[page_no]
+        self.ok = page.rotation == 0  # rotated pages: fall back to the plain raster
+        self.dl = page.get_displaylist()
+        self.dpi, self.f = dpi, factor
+
+    def window(self, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
+        z = 72.0 / self.dpi
+        clip = pymupdf.Rect(x0 * z, y0 * z, x1 * z, y1 * z)
+        zoom = self.f * self.dpi / 72
+        pix = self.dl.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip,
+                                 colorspace=pymupdf.csRGB, alpha=False)
+        a = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+        return cv2.resize(a, (x1 - x0, y1 - y0), interpolation=cv2.INTER_AREA)
+
+    def close(self) -> None:
+        self.doc.close()
+
+
 def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray, valid: np.ndarray, words: list[Word],
-               dpi: int, params: TextParams | None = None) -> TextResult:
+               dpi: int, params: TextParams | None = None, renderer: RefRenderer | None = None) -> TextResult:
     p = params or TextParams()
     s = dpi / 72.0
     k = dpi / 300.0
@@ -151,9 +196,10 @@ def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray, valid: np.ndarray, wor
     margin = round(p.margin_pt * s)
     H, W = ref_rgb.shape[:2]
     flags: list[TextFlag] = []
+    owner: list[int] = []  # index of the word whose check raised each flag
     unchecked: list[str] = []
 
-    for wd in words:
+    for wi, wd in enumerate(words):
         x0 = int(np.floor(wd.bbox[0] * s)) - margin
         y0 = int(np.floor(wd.bbox[1] * s)) - margin
         x1 = int(np.ceil(wd.bbox[2] * s)) + margin
@@ -162,7 +208,8 @@ def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray, valid: np.ndarray, wor
                 valid[y0:y1, x0:x1].min() == 0:
             unchecked.append(wd.text)
             continue
-        ref = ref_rgb[y0:y1, x0:x1].astype(np.float32)
+        ref = (renderer.window(x0, y0, x1, y1) if renderer is not None and renderer.ok
+               else ref_rgb[y0:y1, x0:x1]).astype(np.float32)
         # Channel where this text stands out most from its background.
         lo = np.percentile(ref.reshape(-1, 3), 3, axis=0)
         hi = np.percentile(ref.reshape(-1, 3), 97, axis=0)
@@ -175,11 +222,13 @@ def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray, valid: np.ndarray, wor
         res = cv2.matchTemplate(S_big, R, cv2.TM_CCOEFF_NORMED)
         _, corr, _, loc = cv2.minMaxLoc(res)
         ox, oy = _subpixel(res, *loc)
-        S = cv2.warpAffine(S_big, np.float32([[1, 0, ox], [0, 1, oy]]), (R.shape[1], R.shape[0]),
+        M = _refine_affine(R, S_big, np.float32([[1, 0, ox], [0, 1, oy]]))
+        S = cv2.warpAffine(S_big, M, (R.shape[1], R.shape[0]),
                            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
         if corr < p.min_corr:
             flags.append(TextFlag(0, "word mismatch", wd.text, wd.text, wd.line, x0, y0, x1 - x0, y1 - y0,
                                   0.0, round(float(corr), 3)))
+            owner.append(wi)
             continue
 
         # Ink coverage, each image from its own paper / ink levels (robust to tone and paper tint).
@@ -211,6 +260,7 @@ def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray, valid: np.ndarray, wor
         rim = max(2, round(2 * k))
         sig = p.blur_sigma * k
         area = 2 * np.pi * sig * sig  # local sum = Gaussian mean x this
+        found: list[TextFlag] = []
         for kind, v in (("missing ink", -res_ - allow), ("extra ink", res_ - allow)):
             v = np.maximum(v, 0)
             v[:rim], v[-rim:], v[:, :rim], v[:, -rim:] = 0, 0, 0, 0
@@ -222,9 +272,12 @@ def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray, valid: np.ndarray, wor
             for i in range(1, n):
                 mass = float(local[lab == i].max())
                 bx, by, bw, bh = (int(q) for q in st[i, :4])
-                flags.append(_char_flag(kind, wd, s, x0, y0, bx, by, bw, bh, mass / (k * k), corr))
+                found.append(_char_flag(kind, wd, s, x0, y0, bx, by, bw, bh, mass / (k * k), corr))
+        merged = _merge(found, wd, s, gap=10 ** 6)  # one flag per word, naming every affected character
+        flags.extend(merged)
+        owner.extend([wi] * len(merged))
 
-    flags = _dedupe(flags)
+    flags = _dedupe(flags, owner, words, s)
     px_mm = 25.4 / dpi
     flags.sort(key=lambda f: (f.y // max(1, round(3 * s)), f.x))
     for i, f in enumerate(flags, 1):
@@ -243,6 +296,27 @@ def _char_flag(kind: str, wd: Word, s: float, x0: int, y0: int, bx: int, by: int
                     round(mass, 1), round(float(corr), 3))
 
 
+def _merge(found: list[TextFlag], wd: Word, s: float, gap: int) -> list[TextFlag]:
+    """One flag per defect: merge a word's blobs that lie within `gap` px of each other
+    (a changed letter shows as several missing + extra blobs)."""
+    groups: list[list[TextFlag]] = []
+    for f in found:
+        hit = [g for g in groups if any(f.x - gap <= o.x + o.w and o.x - gap <= f.x + f.w and
+                                        f.y - gap <= o.y + o.h and o.y - gap <= f.y + f.h for o in g)]
+        for g in hit:
+            groups.remove(g)
+        groups.append(sum(hit, []) + [f])
+    out = []
+    for g in groups:
+        x0, y0 = min(f.x for f in g), min(f.y for f in g)
+        x1, y1 = max(f.x + f.w for f in g), max(f.y + f.h for f in g)
+        kinds = {f.kind for f in g}
+        kind = kinds.pop() if len(kinds) == 1 else "changed shape"
+        mf = _char_flag(kind, wd, s, 0, 0, x0, y0, x1 - x0, y1 - y0, sum(f.mass for f in g), g[0].corr)
+        out.append(mf)
+    return out
+
+
 def _predict_print(cr: np.ndarray, cs: np.ndarray, k: float, use: np.ndarray | None = None,
                    bins: int = 24) -> np.ndarray:
     """Blur cr with the best-fitting Gaussian, then map through a per-word tone curve
@@ -252,8 +326,8 @@ def _predict_print(cr: np.ndarray, cs: np.ndarray, k: float, use: np.ndarray | N
     edges = np.linspace(0, 1, bins + 1)
     centers = (edges[:-1] + edges[1:]) / 2
     use = np.ones(cr.shape, bool) if use is None else use
-    for sig in (0.5, 0.75, 1.0, 1.4):
-        rb = cv2.GaussianBlur(cr, (0, 0), sig * k)
+    for sig in (0.0, 0.3, 0.5, 0.75, 1.0, 1.4):  # 0 = sharp digital render (PDF vs PDF)
+        rb = cv2.GaussianBlur(cr, (0, 0), sig * k) if sig > 0 else cr
         idx = np.clip((rb * bins).astype(np.int32), 0, bins - 1)
         iu, cu = idx[use], cs[use]
         curve = np.full(bins, np.nan, np.float32)
@@ -268,10 +342,20 @@ def _predict_print(cr: np.ndarray, cs: np.ndarray, k: float, use: np.ndarray | N
     return best
 
 
-def _dedupe(flags: list[TextFlag]) -> list[TextFlag]:
-    """Neighbouring words' check windows overlap; keep one flag per spot (the larger)."""
+def _dedupe(flags: list[TextFlag], owner: list[int], words: list[Word], s: float) -> list[TextFlag]:
+    """Neighbouring words' check windows overlap, so one defect can be found several times.
+    A flag inside another word's box is left to that word's own check; flags between
+    words (e.g. a stray spot in a gap) are kept and de-duplicated by position."""
+    def inside(f: TextFlag, w: Word) -> bool:
+        cx, cy = f.x + f.w / 2, f.y + f.h / 2
+        return w.bbox[0] * s <= cx <= w.bbox[2] * s and w.bbox[1] * s <= cy <= w.bbox[3] * s
+    kept = []
+    for f, wi in zip(flags, owner):
+        if f.kind != "word mismatch" and not inside(f, words[wi]) and                 any(inside(f, w) for j, w in enumerate(words) if j != wi):
+            continue
+        kept.append(f)
     out: list[TextFlag] = []
-    for f in sorted(flags, key=lambda f: -(f.w * f.h)):
+    for f in sorted(kept, key=lambda f: -(f.w * f.h)):
         if not any(g.x <= f.x + f.w // 2 <= g.x + g.w and g.y <= f.y + f.h // 2 <= g.y + g.h for g in out):
             out.append(f)
     return out

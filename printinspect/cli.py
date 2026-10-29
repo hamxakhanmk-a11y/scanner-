@@ -21,7 +21,7 @@ from .imageio import imread, imwrite, load_any, save_rgb
 from .metrics import RunMetrics
 from .photo import flatten_illumination, substrate_mask
 from .report import render_heatmap, save_preview, save_region_crops, write_json
-from .text import TextParams, check_text, extract_words
+from .text import RefRenderer, TextParams, check_text, extract_words
 
 log = logging.getLogger("printinspect")
 
@@ -146,7 +146,8 @@ def run(args: argparse.Namespace, argv_override: list[str] | None = None) -> int
         with m.stage("load_ref"):
             ref = load_any(args.reference, args.dpi, args.page)
         with m.stage("load_scan"):
-            scan = load_any(args.scan, args.dpi, args.scan_page)
+            # PDF vs PDF: anti-aliased render, so stems aren't snapped to a different pixel grid
+            scan = load_any(args.scan, args.dpi, args.scan_page, supersample=4 if digital else 1)
         log.info("reference %dx%d, scan %dx%d", ref.shape[1], ref.shape[0], scan.shape[1], scan.shape[0])
 
         ignore = None
@@ -194,7 +195,11 @@ def run(args: argparse.Namespace, argv_override: list[str] | None = None) -> int
                 if words:
                     tp = TextParams(min_mass=args.text_mass, min_excess=args.text_excess,
                                     tolerance_px=args.text_tol)
-                    tr = check_text(ref, al.warped, valid, words, args.dpi, tp)
+                    renderer = RefRenderer(args.reference, args.page, args.dpi)
+                    try:
+                        tr = check_text(ref, al.warped, valid, words, args.dpi, tp, renderer)
+                    finally:
+                        renderer.close()
                     text_flags = tr.flags
                     result["text"] = {"words": tr.words, "flagged": len(tr.flags), "unchecked": tr.unchecked,
                                       "params": vars(tp), "flags": [f.to_dict() | {"message": f.message}

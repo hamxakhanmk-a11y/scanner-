@@ -49,9 +49,11 @@ def test_defect_job_end_to_end(client: TestClient, samples: Path) -> None:
     _wait(client, job_id)
     page = client.get(f"/jobs/{job_id}")
     assert page.status_code == 200
-    assert "4 regions to check" in page.text
+    assert "2 text errors and 4 other differences to check" in page.text
+    assert "&#34;Cream&#34;: characters &#34;ea&#34; printed differently" in page.text
     assert client.get(f"/jobs/{job_id}/out/heatmap_preview.jpg").status_code == 200
     assert client.get(f"/jobs/{job_id}/out/crops/region_1.jpg").status_code == 200
+    assert client.get(f"/jobs/{job_id}/out/crops/text_1.jpg").status_code == 200
     assert "Defect test" in client.get("/").text
 
 

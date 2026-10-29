@@ -31,17 +31,26 @@ def imwrite(path: Path, img: np.ndarray, params: list[int] | None = None) -> boo
     return bool(ok)
 
 
-def rasterize_pdf(pdf_path: Path, dpi: int = 300, page: int = 0) -> np.ndarray:
+def rasterize_pdf(pdf_path: Path, dpi: int = 300, page: int = 0, supersample: int = 1) -> np.ndarray:
     """Rasterize one PDF page to an RGB uint8 array (H, W, 3).
 
+    supersample > 1 renders at that multiple and area-averages down: true ink coverage per
+    pixel instead of glyph stems snapped to the pixel grid (matters for PDF vs PDF).
     Note: no ICC conversion yet (pipeline step 1 calls for a press profile;
     milestone 1 compares in device RGB after photometric normalization).
     """
     with pymupdf.open(pdf_path) as doc:
         if not 0 <= page < doc.page_count:
             raise ValueError(f"page {page} out of range (PDF has {doc.page_count})")
-        pix = doc[page].get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
+        pg = doc[page]
+        w, h = round(pg.rect.width * dpi / 72), round(pg.rect.height * dpi / 72)
+        while supersample > 1 and w * h * supersample ** 2 > 150_000_000:  # keep the render < 150 MP
+            supersample -= 1
+        pix = pg.get_pixmap(dpi=dpi * supersample, colorspace=pymupdf.csRGB, alpha=False)
         arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        if supersample > 1:
+            return cv2.resize(arr, (round(pix.width / supersample), round(pix.height / supersample)),
+                              interpolation=cv2.INTER_AREA)
         return arr.copy()  # detach from pixmap buffer
 
 
@@ -70,10 +79,10 @@ def _load_heif(path: Path) -> np.ndarray:
         return np.asarray(ImageOps.exif_transpose(im).convert("RGB")).copy()
 
 
-def load_any(path: Path, dpi: int = 300, page: int = 0) -> np.ndarray:
+def load_any(path: Path, dpi: int = 300, page: int = 0, supersample: int = 1) -> np.ndarray:
     """PDF (rasterized at dpi) or image file, as RGB uint8."""
     if path.suffix.lower() == ".pdf":
-        return rasterize_pdf(path, dpi, page)
+        return rasterize_pdf(path, dpi, page, supersample)
     return load_scan(path)
 
 

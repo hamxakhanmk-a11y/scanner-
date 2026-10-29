@@ -40,12 +40,47 @@
   {% if job.status == "pass" %}
   <section class="card verdict pass">
     <h2>No differences found</h2>
-    <p class="muted">Nothing above the threshold. The heatmap below shows faint differences for reference.</p>
+    <p class="muted">Nothing above the threshold{% if result.text and result.text.words %}, and all {{ result.text.words }} words of text match the design{% endif %}. The heatmap below shows faint differences for reference.</p>
   </section>
   {% else %}
+  {% set n_text = result.text.flags | length if result.text else 0 %}
+  {% set n_other = result.regions | length %}
   <section class="card verdict fail">
-    <h2>{{ result.region_count }} region{{ "" if result.region_count == 1 else "s" }} to check</h2>
-    <p class="muted">Sorted by severity. Left = approved design, right = {{ "second PDF" if job.display_mode == "PDF vs PDF" else "printed sheet" }} (aligned).</p>
+    <h2>{% if n_text %}{{ n_text }} text error{{ "" if n_text == 1 else "s" }}{% if n_other %} and {% endif %}{% endif %}{% if n_other %}{{ n_other }} other difference{{ "" if n_other == 1 else "s" }}{% endif %} to check</h2>
+    <p class="muted">Left = approved design, right = {{ "second PDF" if job.display_mode == "PDF vs PDF" else "printed sheet" }} (aligned).</p>
+  </section>
+  {% endif %}
+
+  {% if result.text and result.text.warning %}
+  <section class="card error">
+    <h2>Text was not checked</h2>
+    <p>The design PDF has no text layer (text exported as curves or as an image), so the character-by-character check could not run. Export the design from CorelDRAW with text kept as text.</p>
+  </section>
+  {% elif result.text and result.text.unchecked %}
+  <section class="card error">
+    <h2>{{ result.text.unchecked | length }} word{{ "" if result.text.unchecked | length == 1 else "s" }} not checked</h2>
+    <p>These words are outside the scanned area or too close to its edge: {{ result.text.unchecked[:30] | join(", ") }}{% if result.text.unchecked | length > 30 %} …{% endif %}</p>
+  </section>
+  {% endif %}
+
+  {% if result.text and result.text.flags %}
+  <section class="card">
+    <h2>Text errors</h2>
+    <p class="muted small">Each word of the design's text was compared character by character with the print. {{ result.text.words }} words checked.</p>
+    <div class="regions">
+      {% for f in result.text.flags[:100] %}
+      <figure class="region">
+        <img src="/jobs/{{ job.id }}/out/crops/text_{{ f.id }}.jpg" alt="Text error T{{ f.id }}" loading="lazy">
+        <figcaption>
+          <span class="region-id">T{{ f.id }}</span>
+          <span>{{ f.message }}</span>
+          <span class="muted" dir="auto">Line: {{ f.line[:90] }}{% if f.line | length > 90 %}…{% endif %}</span>
+          <span class="muted">at {{ "%.1f" | format(f.x_mm) }}, {{ "%.1f" | format(f.y_mm) }} mm</span>
+        </figcaption>
+      </figure>
+      {% endfor %}
+    </div>
+    {% if result.text.flags | length > 100 %}<p class="muted small">Showing 100 of {{ result.text.flags | length }}.</p>{% endif %}
   </section>
   {% endif %}
 
@@ -61,7 +96,7 @@
 
   {% if result.regions %}
   <section class="card">
-    <h2>Flagged regions</h2>
+    <h2>Other differences</h2>
     <div class="regions">
       {% for r in result.regions[:100] %}
       <figure class="region">
