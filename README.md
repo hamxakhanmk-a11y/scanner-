@@ -1,0 +1,80 @@
+# Print Inspection — Milestone 1
+
+CLI that compares one scanned up against its client-approved PDF, aligns them,
+and writes a diff heatmap, a list of flagged regions, and per-stage memory/timing.
+See `CLAUDE.md` for the project brief.
+
+## Setup (macOS / Linux / Windows)
+
+```sh
+uv venv --python 3.11 .venv
+uv pip install --python .venv -r requirements.txt
+```
+
+## App (browser UI)
+
+Double-click `start_app.command` (Mac) or `start_app.bat` (Windows), or:
+
+```sh
+.venv/bin/python -m printinspect.web            # opens http://localhost:8000
+```
+
+Upload the approved design (PDF or image) and the scan/photo, pick **Scanner** or **Phone photo**,
+and run. The second file can also be a **PDF**: two PDFs are compared digitally (exact colours,
+ΔE threshold 4, tolerance 1 px, no tone matching), e.g. our designed sheet vs the client's file. Jobs run one at a time in the background (each in its own process, so memory is freed
+after every job). The job page shows pass/fail, the heatmap, and a reference-vs-scan crop of each
+flagged region; "Run again" re-runs the same files with other settings.
+
+- Listens on `127.0.0.1` only (this PC). `--port`, `--no-browser`, `--data DIR` are available.
+- Jobs are stored in `~/PrintInspection` (override with `--data` or `PRINTINSPECT_DATA`):
+  `printinspect.db` (SQLite) + `jobs/<id>/` (inputs and outputs). Back up by copying the folder.
+
+## CLI
+
+```sh
+.venv/bin/python -m printinspect REFERENCE.pdf SCAN.tif -o runs/job123
+```
+
+Options: `--page`, `--dpi` (default 300, match the scan), `--threshold` (ΔE, default 12),
+`--min-area` (px, default 40), `--group` (merge blobs within px, default 12), `--tolerance` (misregistration px, default 2), `--blur`
+(sigma px, default 1.5), `--border`, `--ignore-mask mask.png` (white = ignore; foil/UV/varnish,
+in reference pixel frame), `--no-ecc`, `--save-aligned`, `-v`.
+
+Exit code: `0` pass, `1` regions flagged, `2` error (e.g. alignment failed).
+
+Outputs in the run directory:
+
+| file | contents |
+|---|---|
+| `heatmap.png` | reference (washed out) + ΔE heat overlay, flagged regions boxed & numbered |
+| `flag_mask.png` | binary mask of flagged pixels |
+| `result.json` | status, regions (px + mm, max/mean ΔE), homography, params, metrics |
+| `run.log` | log incl. per-stage time, RSS start/end and peak |
+
+## Pipeline (milestone 1)
+
+1. Rasterize PDF page at `--dpi` (PyMuPDF, device RGB — no ICC yet).
+2. Load scan (OpenCV; up to 2³¹ px).
+3. Align: SIFT + MAGSAC homography on ≤2000 px downscale → ECC homography refinement at ≤3000 px → one full-res warp.
+4. Diff: Gaussian blur → per-channel histogram match scan→reference → Lab →
+   symmetric *tolerance-band* ΔE (each image vs. the other's ±r px min/max envelope, so edge
+   misregistration ≤ r px doesn't fire) → threshold → open/close → connected components ≥ min area.
+
+## Testing
+
+```sh
+.venv/bin/python scripts/make_sample.py --out samples   # synthetic ref + clean/defective scans
+.venv/bin/python -m pytest -q
+.venv/bin/python scripts/bench_large.py --out bench     # full 36x25in sheet @300 DPI
+```
+
+Benchmark on M3 (full 81 MP sheet in one pass, i.e. worse than the per-up target design):
+**peak RSS 6.4 GB, 11 s**. 4 regions, all in the one defective up; none elsewhere.
+
+## Known limitations / next steps
+
+- Global colour shifts on large flat areas are absorbed by histogram matching — by design;
+  colour drift is milestone-later work (ΔE2000 vs. golden OK-sheet scan, step 8).
+- No ICC conversion yet; needs the press profile (open question).
+- Single global homography; local paper stretch (optical flow / mesh) not yet handled.
+- Not yet: pyvips tiled loading, up splitting, OCR, barcode verify, hot folder, operator review, Windows service.

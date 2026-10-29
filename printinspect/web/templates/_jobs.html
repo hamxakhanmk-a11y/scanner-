@@ -1,0 +1,22 @@
+{% if jobs %}
+<table class="jobs" data-active="{{ 'true' if jobs | selectattr('active') | list else 'false' }}">
+  <thead>
+    <tr><th>Result</th><th>Job</th><th>Design</th><th>Scan</th><th>Mode</th><th class="num">Flags</th><th>Started</th></tr>
+  </thead>
+  <tbody>
+  {% for j in jobs %}
+    <tr onclick="location.href='/jobs/{{ j.id }}'">
+      <td><span class="badge badge-{{ j.status }}">{{ j.status }}</span></td>
+      <td><a href="/jobs/{{ j.id }}">{{ j.name }}</a></td>
+      <td class="muted file">{{ j.ref_name }}</td>
+      <td class="muted file">{{ j.scan_name }}</td>
+      <td class="muted">{{ j.display_mode }}</td>
+      <td class="num">{{ j.region_count if j.region_count is not none else "–" }}</td>
+      <td class="muted nowrap">{{ j.created_at | when }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="empty">No inspections yet. Upload a design and a scan to start.</p>
+{% endif %}

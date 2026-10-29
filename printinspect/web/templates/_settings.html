@@ -1,0 +1,36 @@
+{# Shared settings fields; `s` = existing settings dict or none #}
+<fieldset class="mode">
+  <legend>Image source</legend>
+  <p class="muted small mode-note">Two PDFs are compared exactly (including colour) automatically.</p>
+  <label class="choice">
+    <input type="radio" name="mode" value="scanner" {% if not s or s.mode != 'photo' %}checked{% endif %}>
+    <span><strong>Scanner</strong><br><span class="muted small">Flat scan at known DPI. Most sensitive.</span></span>
+  </label>
+  <label class="choice">
+    <input type="radio" name="mode" value="photo" {% if s and s.mode == 'photo' %}checked{% endif %}>
+    <span><strong>Phone photo</strong><br><span class="muted small">Ignores background and lighting; tolerates curl. Less sensitive.</span></span>
+  </label>
+</fieldset>
+<details class="advanced">
+  <summary>Advanced settings</summary>
+  <div class="grid3">
+    <label>Design PDF page
+      <input type="number" name="page" min="1" value="{{ (s.page + 1) if s else 1 }}">
+    </label>
+    <label>Second PDF page
+      <input type="number" name="scan_page" min="1" value="{{ (s.scan_page + 1) if s and s.scan_page is defined else 1 }}">
+    </label>
+    <label>Scan DPI
+      <input type="number" name="dpi" min="50" max="2400" value="{{ s.dpi if s else 300 }}">
+    </label>
+    <label>ΔE threshold
+      <input type="number" name="threshold" step="0.5" min="1" placeholder="default (12; PDF vs PDF 4)"
+             value="{{ s.threshold if s and s.threshold is not none else '' }}">
+    </label>
+    <label>Min. flag size (px)
+      <input type="number" name="min_area" min="1" placeholder="default"
+             value="{{ s.min_area if s and s.min_area is not none else '' }}">
+    </label>
+  </div>
+  <p class="muted small">Higher threshold or min. size = fewer, more certain flags.</p>
+</details>

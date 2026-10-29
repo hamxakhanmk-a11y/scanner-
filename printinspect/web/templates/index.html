@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="layout">
+  <section class="card new-job">
+    <h1>New inspection</h1>
+    <form id="new-job" method="post" action="/jobs" enctype="multipart/form-data">
+      <label class="drop" for="reference">
+        <span class="drop-title">1 · Approved design</span>
+        <span class="muted small">PDF from prepress, or an image of the approved OK sheet</span>
+        <input id="reference" type="file" name="reference" required
+               accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff,.heic,.heif">
+        <span class="drop-file muted small" data-for="reference">No file chosen</span>
+      </label>
+      <label class="drop" for="scan">
+        <span class="drop-title">2 · Sheet or PDF to check</span>
+        <span class="muted small">Scan (TIFF/PNG/JPEG), phone photo (JPEG/HEIC), or a PDF to compare against the design</span>
+        <input id="scan" type="file" name="scan" required
+               accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff,.heic,.heif">
+        <span class="drop-file muted small" data-for="scan">No file chosen</span>
+      </label>
+      <label>Job name <span class="muted small">(optional)</span>
+        <input type="text" name="name" placeholder="e.g. Emjard-M batch 0625C">
+      </label>
+      {% with s = none %}{% include "_settings.html" %}{% endwith %}
+      <button type="submit" class="primary">Run inspection</button>
+      <p class="uploading muted small" hidden>Uploading… large scans can take a moment.</p>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Recent inspections</h2>
+    <div id="jobs">{% include "_jobs.html" %}</div>
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  // Show chosen file names and an uploading hint.
+  document.querySelectorAll('.drop input[type=file]').forEach(inp => {
+    inp.addEventListener('change', () => {
+      const el = document.querySelector(`.drop-file[data-for="${inp.id}"]`);
+      el.textContent = inp.files.length ? inp.files[0].name : 'No file chosen';
+      inp.closest('.drop').classList.toggle('has-file', inp.files.length > 0);
+    });
+  });
+  document.getElementById('new-job').addEventListener('submit', e => {
+    e.target.querySelector('button[type=submit]').disabled = true;
+    e.target.querySelector('.uploading').hidden = false;
+  });
+  // Refresh the job list while anything is queued or running.
+  async function poll() {
+    const table = document.querySelector('#jobs table');
+    if (!table || table.dataset.active !== 'true') return;
+    try {
+      const r = await fetch('/partials/jobs');
+      if (r.ok) document.getElementById('jobs').innerHTML = await r.text();
+    } catch (_) {}
+    setTimeout(poll, 3000);
+  }
+  setTimeout(poll, 3000);
+</script>
+{% endblock %}

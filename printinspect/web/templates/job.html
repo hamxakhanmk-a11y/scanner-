@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+{% block title %}{{ job.name }} · Print Inspection{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="/">← All inspections</a></p>
+
+<section class="card job-head">
+  <div class="job-title">
+    <span class="badge badge-{{ job.status }} badge-lg">{{ job.status }}</span>
+    <div>
+      <h1>{{ job.name }}</h1>
+      <p class="muted small">{{ job.created_at | when }} · {{ job.display_mode }} mode</p>
+    </div>
+  </div>
+  <dl class="facts">
+    <div><dt>Design</dt><dd><a href="/jobs/{{ job.id }}/input/reference">{{ job.ref_name }}</a></dd></div>
+    <div><dt>{{ "Compared PDF" if job.display_mode == "PDF vs PDF" else "Scan" }}</dt><dd><a href="/jobs/{{ job.id }}/input/scan">{{ job.scan_name }}</a></dd></div>
+    {% if job.region_count is not none %}<div><dt>Flagged regions</dt><dd>{{ job.region_count }}</dd></div>{% endif %}
+    {% if job.seconds is not none %}<div><dt>Time</dt><dd>{{ "%.1f" | format(job.seconds) }} s</dd></div>{% endif %}
+    {% if job.peak_mb is not none %}<div><dt>Peak memory</dt><dd>{{ "%.1f" | format(job.peak_mb / 1024) }} GB</dd></div>{% endif %}
+  </dl>
+</section>
+
+{% if job.active %}
+<section class="card running">
+  <div class="spinner" aria-hidden="true"></div>
+  <div>
+    <h2>{{ "Waiting in queue…" if job.status == "queued" else "Inspecting…" }}</h2>
+    <p class="muted">Aligning the scan to the design and comparing. A single carton takes a few seconds; a full sheet up to a minute. This page updates by itself.</p>
+  </div>
+</section>
+
+{% elif job.status == "error" %}
+<section class="card error">
+  <h2>Inspection failed</h2>
+  <p>{{ job.error or "Unknown error." }}</p>
+  <p class="muted small">Common causes: the scan and design are different artwork, the wrong PDF page, or the image is too blurry to align.</p>
+</section>
+
+{% elif result %}
+  {% if job.status == "pass" %}
+  <section class="card verdict pass">
+    <h2>No differences found</h2>
+    <p class="muted">Nothing above the threshold. The heatmap below shows faint differences for reference.</p>
+  </section>
+  {% else %}
+  <section class="card verdict fail">
+    <h2>{{ result.region_count }} region{{ "" if result.region_count == 1 else "s" }} to check</h2>
+    <p class="muted">Sorted by severity. Left = approved design, right = {{ "second PDF" if job.display_mode == "PDF vs PDF" else "printed sheet" }} (aligned).</p>
+  </section>
+  {% endif %}
+
+  <section class="card">
+    <div class="section-head">
+      <h2>Heatmap</h2>
+      <a class="small" href="/jobs/{{ job.id }}/out/heatmap.png" target="_blank">Open full resolution ↗</a>
+    </div>
+    <a href="/jobs/{{ job.id }}/out/heatmap.png" target="_blank">
+      <img class="heatmap" src="/jobs/{{ job.id }}/out/heatmap_preview.jpg" alt="Difference heatmap">
+    </a>
+  </section>
+
+  {% if result.regions %}
+  <section class="card">
+    <h2>Flagged regions</h2>
+    <div class="regions">
+      {% for r in result.regions[:100] %}
+      <figure class="region">
+        <img src="/jobs/{{ job.id }}/out/crops/region_{{ r.id }}.jpg" alt="Region {{ r.id }}" loading="lazy">
+        <figcaption>
+          <span class="region-id">#{{ r.id }}</span>
+          <span>at {{ "%.1f" | format(r.x_mm) }}, {{ "%.1f" | format(r.y_mm) }} mm</span>
+          <span class="muted">{{ "%.1f" | format(r.w_mm) }} × {{ "%.1f" | format(r.h_mm) }} mm</span>
+          <span class="muted">ΔE {{ "%.0f" | format(r.max_de) }}</span>
+        </figcaption>
+      </figure>
+      {% endfor %}
+    </div>
+    {% if result.regions | length > 100 %}<p class="muted small">Showing the 100 most severe of {{ result.regions | length }}.</p>{% endif %}
+  </section>
+  {% endif %}
+{% endif %}
+
+{% if not job.active %}
+<section class="card">
+  <h2>Run again with different settings</h2>
+  <form method="post" action="/jobs/{{ job.id }}/rerun">
+    {% with s = job.settings %}{% include "_settings.html" %}{% endwith %}
+    <button type="submit">Run again</button>
+  </form>
+</section>
+{% endif %}
+
+<section class="card">
+  <details>
+    <summary>Run log</summary>
+    <pre class="log">{{ log or "No log yet." }}</pre>
+  </details>
+</section>
+
+{% if job.status != "running" %}
+<form method="post" action="/jobs/{{ job.id }}/delete" class="danger-zone"
+      onsubmit="return confirm('Delete this inspection and its files?')">
+  <button type="submit" class="danger">Delete inspection</button>
+</form>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if job.active %}
+<script>
+  async function poll() {
+    try {
+      const r = await fetch('/jobs/{{ job.id }}/status');
+      if (r.ok && !(await r.json()).active) { location.reload(); return; }
+    } catch (_) {}
+    setTimeout(poll, 1500);
+  }
+  setTimeout(poll, 1500);
+</script>
+{% endif %}
+{% endblock %}
