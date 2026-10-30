@@ -1,14 +1,16 @@
 :root {
-  --bg: #f4f5f7;
+  --bg: #f8f3f3;
   --card: #ffffff;
   --text: #1c1f24;
-  --muted: #69707d;
-  --border: #e1e4e8;
-  --accent: #b8860b;       /* print gold */
+  --muted: #75666a;
+  --border: #e9dcde;
+  --accent: #7b1228;       /* red maroon */
+  --accent-dark: #560b1b;
+  --accent-tint: #f9eaed;
   --accent-ink: #ffffff;
   --pass: #1f7a3f;
   --pass-bg: #e3f4e8;
-  --fail: #b42318;
+  --fail: #d0021b;           /* brighter than the maroon theme, so a FAIL still stands out */
   --fail-bg: #fde8e6;
   --warn: #8a5a00;
   --warn-bg: #fff3d6;
@@ -21,7 +23,7 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font-size: 15px; line-height: 1.45; }
-a { color: var(--info); text-decoration: none; }
+a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 h1, h2 { margin: 0 0 .6rem; line-height: 1.2; }
 h1 { font-size: 1.35rem; }
@@ -32,9 +34,9 @@ h2 { font-size: 1.1rem; }
 
 .topbar {
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
-  padding: .8rem 1.5rem; background: #15171b; color: #fff;
+  padding: .8rem 1.5rem; background: var(--accent-dark); color: #fff;
 }
-.topbar .muted { color: #a3a9b4; }
+.topbar .muted { color: #e3c6cc; }
 .brand { color: #fff; font-weight: 650; font-size: 1.05rem; display: flex; align-items: center; gap: .55rem; }
 .brand:hover { text-decoration: none; }
 .brand-mark { width: 18px; height: 18px; border-radius: 4px; background: conic-gradient(#00a3e0 0 25%, #e6007e 0 50%, #ffe600 0 75%, #222 0); }
@@ -55,7 +57,7 @@ input[type=text], input[type=number] {
 input:focus { outline: 2px solid color-mix(in srgb, var(--accent) 50%, transparent); border-color: var(--accent); }
 .drop {
   display: flex; flex-direction: column; gap: .2rem; padding: .9rem 1rem;
-  border: 1.5px dashed #c5cad2; border-radius: var(--radius); cursor: pointer; background: #fafbfc;
+  border: 1.5px dashed #d2bcc1; border-radius: var(--radius); cursor: pointer; background: #fdfafa;
 }
 .drop:hover { border-color: var(--accent); }
 .drop.has-file { border-style: solid; border-color: var(--pass); background: var(--pass-bg); }
@@ -67,7 +69,7 @@ input:focus { outline: 2px solid color-mix(in srgb, var(--accent) 50%, transpare
 fieldset.mode { border: 0; padding: 0; margin: 0 0 .9rem; display: grid; gap: .5rem; }
 fieldset.mode legend { font-weight: 550; margin-bottom: .4rem; padding: 0; }
 label.choice { display: flex; gap: .6rem; align-items: flex-start; padding: .6rem .75rem; border: 1px solid var(--border); border-radius: 8px; margin: 0; font-weight: 400; cursor: pointer; }
-label.choice:has(input:checked) { border-color: var(--accent); background: #fdf8ec; }
+label.choice:has(input:checked) { border-color: var(--accent); background: var(--accent-tint); }
 label.choice input { margin-top: .25rem; accent-color: var(--accent); }
 
 details.advanced { margin-bottom: 1rem; }
@@ -79,9 +81,9 @@ button {
   font: inherit; font-weight: 600; padding: .6rem 1.1rem; border-radius: 8px; cursor: pointer;
   border: 1px solid var(--border); background: #fff; color: var(--text);
 }
-button:hover { border-color: #b8bec8; }
+button:hover { border-color: var(--accent); }
 button.primary { width: 100%; background: var(--accent); border-color: var(--accent); color: var(--accent-ink); padding: .75rem; }
-button.primary:hover { filter: brightness(1.05); }
+button.primary:hover { background: var(--accent-dark); border-color: var(--accent-dark); }
 button:disabled { opacity: .6; cursor: wait; }
 button.danger { color: var(--fail); border-color: #f2c4bf; }
 .danger-zone { text-align: right; }
@@ -99,7 +101,7 @@ table.jobs { width: 100%; border-collapse: collapse; font-size: .92rem; }
 table.jobs th { text-align: left; font-weight: 600; color: var(--muted); font-size: .8rem; text-transform: uppercase; letter-spacing: .03em; padding: .4rem .5rem; border-bottom: 1px solid var(--border); }
 table.jobs td { padding: .6rem .5rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
 table.jobs tbody tr { cursor: pointer; }
-table.jobs tbody tr:hover { background: #f8f9fb; }
+table.jobs tbody tr:hover { background: var(--accent-tint); }
 table.jobs .num { text-align: right; }
 table.jobs .file { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty { color: var(--muted); padding: 2rem 0; text-align: center; }
@@ -131,11 +133,11 @@ table.jobs .file { max-width: 180px; overflow: hidden; text-overflow: ellipsis; 
 img.heatmap { display: block; width: 100%; height: auto; border-radius: 6px; border: 1px solid var(--border); }
 
 .regions { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 1rem; }
-.region { margin: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #fafbfc; }
+.region { margin: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #fdfafa; }
 .region img { display: block; width: 100%; height: auto; background: #fff; }
 .region figcaption { display: flex; gap: .8rem; flex-wrap: wrap; padding: .5rem .7rem; font-size: .85rem; }
 .region-id { font-weight: 700; color: var(--fail); }
 
-pre.log { background: #15171b; color: #d6dae0; padding: 1rem; border-radius: 8px; overflow-x: auto; font-size: .78rem; line-height: 1.5; max-height: 420px; }
+pre.log { background: #2a1015; color: #ecdfe1; padding: 1rem; border-radius: 8px; overflow-x: auto; font-size: .78rem; line-height: 1.5; max-height: 420px; }
 
 .mode-note { margin: 0 0 .2rem; }
