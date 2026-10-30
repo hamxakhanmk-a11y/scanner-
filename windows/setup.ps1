@@ -76,6 +76,11 @@ $lnk.TargetPath = Join-Path $root "start_app.bat"
 $lnk.WorkingDirectory = $root
 $lnk.Description = "Start Print Inspection with the text check (opens in your browser)"
 $lnk.Save()
-Write-Host "  'Print Inspection (Text Check)' shortcut created on the desktop"
+$lnk = $ws.CreateShortcut((Join-Path $desktop "Update Print Inspection.lnk"))
+$lnk.TargetPath = Join-Path $root "update_app.bat"
+$lnk.WorkingDirectory = $root
+$lnk.Description = "Download the latest version of Print Inspection from GitHub"
+$lnk.Save()
+Write-Host "  'Print Inspection (Text Check)' and 'Update Print Inspection' shortcuts created on the desktop"
 
 Write-Host "`nSetup complete. Next: run windows\setup_scanner_share.ps1 as Administrator (see INSTALL_WINDOWS.md)." -ForegroundColor Green
