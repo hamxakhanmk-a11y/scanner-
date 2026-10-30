@@ -1,7 +1,7 @@
 # Installing Print Inspection on the scanner PC (Windows 10/11)
 
 Everything runs on this one PC: the Contex scanner saves scans into a shared folder on it,
-and the app runs here and opens in the browser at `http://localhost:8000`.
+and the app runs here and opens in the browser at `http://localhost:8001`.
 
 ```
  Contex SD One MF (192.168.0.35) ──LAN──► this PC: C:\ScannerInbox  ──►  Print Inspection app
@@ -18,13 +18,18 @@ and the app runs here and opens in the browser at `http://localhost:8000`.
 
 ## 1. Copy the app
 
-1. Copy `print-inspection-<version>-<date>.zip` to the PC (USB stick or network).
-2. Unzip it to **`C:\PrintInspection`** so you have `C:\PrintInspection\print-inspection\...`.
+1. Install [Git for Windows](https://git-scm.com/download/win) if the PC doesn't have it.
+2. Open a terminal and download the app (sign in to GitHub if a browser window asks):
+
+   ```powershell
+   git clone https://github.com/hamxakhanmk-a11y/scanner-.git C:\PrintInspection\print-inspection-text
+   ```
+
    Avoid Desktop/Documents if they sync to OneDrive.
 
 ## 2. Install (normal user)
 
-In File Explorer open `C:\PrintInspection\print-inspection`, right-click an empty area →
+In File Explorer open `C:\PrintInspection\print-inspection-text`, right-click an empty area →
 **Open in Terminal**, and run:
 
 ```powershell
@@ -32,7 +37,7 @@ powershell -ExecutionPolicy Bypass -File windows\setup.ps1
 ```
 
 It installs Python 3.11 and the exact package versions into `.venv`, checks RAM/disk, runs a
-self-test inspection, and puts a **Print Inspection** shortcut on the desktop. Takes a few
+self-test inspection, and puts a **Print Inspection (Text Check)** shortcut on the desktop. Takes a few
 minutes the first time. Safe to re-run.
 
 ## 3. Scanner shared folder (Administrator, once)
@@ -71,9 +76,9 @@ appear in `C:\ScannerInbox`. On the 100 Mbit link a full 36×25" TIFF (~150 MB) 
 
 ## 5. Use it
 
-Double-click **Print Inspection** on the desktop (a console window opens — leave it open;
+Double-click **Print Inspection (Text Check)** on the desktop (a console window opens — leave it open;
 closing it stops the app). In the browser: upload the approved PDF and the scan from
-`C:\ScannerInbox`, choose **Scanner**, run. Jobs are stored in `C:\Users\<you>\PrintInspection`.
+`C:\ScannerInbox`, choose **Scanner**, run. Jobs are stored in `C:\Users\<you>\PrintInspectionText`.
 
 ## Troubleshooting
 
@@ -88,5 +93,5 @@ closing it stops the app). In the browser: upload the approved PDF and the scan 
 
 ## Updating later
 
-Unzip the new release over `C:\PrintInspection\print-inspection` (job data is stored
-separately in your user folder and is kept), then re-run step 2.
+In `C:\PrintInspection\print-inspection-text`, run `git pull` (job data is stored separately
+in your user folder and is kept), then re-run step 2 if `requirements.txt` changed.

@@ -71,11 +71,11 @@ Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 Step "Desktop shortcut"
 $desktop = [Environment]::GetFolderPath("Desktop")
 $ws = New-Object -ComObject WScript.Shell
-$lnk = $ws.CreateShortcut((Join-Path $desktop "Print Inspection.lnk"))
+$lnk = $ws.CreateShortcut((Join-Path $desktop "Print Inspection (Text Check).lnk"))
 $lnk.TargetPath = Join-Path $root "start_app.bat"
 $lnk.WorkingDirectory = $root
-$lnk.Description = "Start Print Inspection (opens in your browser)"
+$lnk.Description = "Start Print Inspection with the text check (opens in your browser)"
 $lnk.Save()
-Write-Host "  'Print Inspection' shortcut created on the desktop"
+Write-Host "  'Print Inspection (Text Check)' shortcut created on the desktop"
 
 Write-Host "`nSetup complete. Next: run windows\setup_scanner_share.ps1 as Administrator (see INSTALL_WINDOWS.md)." -ForegroundColor Green
