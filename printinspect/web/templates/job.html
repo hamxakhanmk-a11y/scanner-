@@ -40,7 +40,7 @@
   {% if job.status == "pass" %}
   <section class="card verdict pass">
     <h2>No differences found</h2>
-    <p class="muted">Nothing above the threshold{% if result.text and result.text.words %}, and all {{ result.text.words }} words of text match the design{% endif %}. The heatmap below shows faint differences for reference.</p>
+    <p class="muted">Nothing above the threshold{% if result.text and result.text.words %}, and all {{ result.text.words }} text blocks match the design{% endif %}. The heatmap below shows faint differences for reference.</p>
   </section>
   {% else %}
   {% set n_text = result.text.flags | length if result.text else 0 %}
@@ -88,10 +88,17 @@
   </section>
   {% endif %}
 
+  {% if result.text and result.text.moved %}
+  <section class="card">
+    <h2>Printed in a different position</h2>
+    <p>{{ result.text.moved | length }} block{{ "" if result.text.moved | length == 1 else "s" }} of text or graphics {{ "is" if result.text.moved | length == 1 else "are" }} more than 0.5 mm from where the design has {{ "it" if result.text.moved | length == 1 else "them" }} (largest {{ result.text.moved | map(attribute="moved_mm") | max }} mm). Their content was still compared. This doesn't fail the sheet, but check the plates were made from this version of the design.</p>
+  </section>
+  {% endif %}
+
   {% if result.text and result.text.flags %}
   <section class="card">
     <h2>Text errors</h2>
-    <p class="muted small">Each word of the design's text was compared character by character with the print. {{ result.text.words }} words checked{% if result.sheet %} on each up{% endif %}. The word named is the design's; the crop shows design (left) and print (right).</p>
+    <p class="muted small">{% if result.text.live_words is defined and result.text.live_words < result.text.words %}{{ result.text.words }} blocks of text and graphics compared with the print ({{ result.text.live_words }} with readable text; the rest are outlines, so no characters can be named). {% else %}{{ result.text.words }} words compared with the print. {% endif %}{% if result.sheet and result.text.ups_compared %}"On every up" = differs from the design; "differs from the other ups" = a fault on that up only. {% endif %}Crops show design (left) and print (right).</p>
     <div class="regions">
       {% for f in result.text.flags[:100] %}
       <figure class="region">

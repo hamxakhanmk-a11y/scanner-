@@ -48,13 +48,16 @@ def _scale_h(H: np.ndarray, s_src: float, s_dst: float) -> np.ndarray:
     return S_dst_inv @ H @ S_src
 
 
-def coarse_homography(ref: np.ndarray, scan: np.ndarray, max_side: int = 2000) -> tuple[np.ndarray, int]:
+def coarse_homography(ref: np.ndarray, scan: np.ndarray, max_side: int = 2000,
+                      ref_mask: np.ndarray | None = None, affine: bool = False) -> tuple[np.ndarray, int]:
     g_ref, s_ref = _gray_small(ref, max_side)
     g_scan, s_scan = _gray_small(scan, max_side)
+    m_small = None if ref_mask is None else cv2.resize(ref_mask, (g_ref.shape[1], g_ref.shape[0]),
+                                                       interpolation=cv2.INTER_NEAREST)
 
     sift = cv2.SIFT_create(nfeatures=8000)
     k1, d1 = sift.detectAndCompute(g_scan, None)
-    k2, d2 = sift.detectAndCompute(g_ref, None)
+    k2, d2 = sift.detectAndCompute(g_ref, m_small)
     if d1 is None or d2 is None or len(k1) < 10 or len(k2) < 10:
         raise AlignmentError("not enough features to align (blank or unrelated images?)")
 
@@ -66,7 +69,13 @@ def coarse_homography(ref: np.ndarray, scan: np.ndarray, max_side: int = 2000) -
 
     src = np.float32([k1[m.queryIdx].pt for m in good])
     dst = np.float32([k2[m.trainIdx].pt for m in good])
-    H, inl = cv2.findHomography(src, dst, cv2.USAC_MAGSAC, 3.0, maxIters=10000, confidence=0.999)
+    if affine:
+        # Scanner: no perspective, but feed direction and sensor direction may scale differently.
+        A, inl = cv2.estimateAffine2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=3.0,
+                                      maxIters=10000, confidence=0.999)
+        H = None if A is None else np.vstack([A, [0, 0, 1]])
+    else:
+        H, inl = cv2.findHomography(src, dst, cv2.USAC_MAGSAC, 3.0, maxIters=10000, confidence=0.999)
     if H is None:
         raise AlignmentError("homography estimation failed")
     n_inl = int(inl.sum())
@@ -77,7 +86,8 @@ def coarse_homography(ref: np.ndarray, scan: np.ndarray, max_side: int = 2000) -
 
 
 def refine_ecc(ref: np.ndarray, scan: np.ndarray, H0: np.ndarray, max_side: int = 3000,
-               iterations: int = 100, eps: float = 1e-6) -> tuple[np.ndarray, float | None]:
+               iterations: int = 100, eps: float = 1e-6,
+               ref_mask: np.ndarray | None = None) -> tuple[np.ndarray, float | None]:
     """Refine H0 with ECC. Returns (H, score); falls back to H0 if ECC fails."""
     g_ref, s = _gray_small(ref, max_side)
     h, w = g_ref.shape
@@ -91,6 +101,8 @@ def refine_ecc(ref: np.ndarray, scan: np.ndarray, H0: np.ndarray, max_side: int 
     pre = cv2.warpPerspective(g_scan, H0_s, (w, h), flags=cv2.INTER_LINEAR)
     mask = cv2.warpPerspective(np.full_like(g_scan, 255), H0_s, (w, h), flags=cv2.INTER_NEAREST)
     mask = cv2.erode(mask, np.ones((5, 5), np.uint8))
+    if ref_mask is not None:
+        mask = cv2.bitwise_and(mask, cv2.resize(ref_mask, (w, h), interpolation=cv2.INTER_NEAREST))
 
     warp = np.eye(3, dtype=np.float32)
     try:
@@ -194,11 +206,16 @@ def refine_local(ref: np.ndarray, warped: np.ndarray, valid: np.ndarray,
 
 
 def align(ref: np.ndarray, scan: np.ndarray, use_ecc: bool = True, use_local: bool = False,
-          ref_mask: np.ndarray | None = None) -> AlignResult:
-    H, n_inl = coarse_homography(ref, scan)
+          ref_mask: np.ndarray | None = None, rigid: bool = False) -> AlignResult:
+    """rigid: affine only, no ECC or tile warp. For real prints whose elements can sit 1-2 mm
+    from the design: a flexible fit bends towards those moved elements (up to 5% scale error
+    seen on a real sheet). Each text block is then found individually by the text check."""
+    H, n_inl = coarse_homography(ref, scan, ref_mask=ref_mask, affine=rigid)
     score = None
+    if rigid:
+        use_ecc = use_local = False
     if use_ecc:
-        H, score = refine_ecc(ref, scan, H)
+        H, score = refine_ecc(ref, scan, H, ref_mask=ref_mask)
     h, w = ref.shape[:2]
     warped = cv2.warpPerspective(scan, H, (w, h), flags=cv2.INTER_LINEAR,
                                  borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))

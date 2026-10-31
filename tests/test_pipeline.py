@@ -192,3 +192,55 @@ def test_sheet_clean_passes_and_wrong_up_count_fails(samples: Path, sheet: Path,
     assert main([ref, scan, "-o", str(tmp_path / "b"), "--sheet", "--ups", "8"]) == 1
     res = json.loads((tmp_path / "b" / "result.json").read_text(encoding="utf-8"))
     assert res["sheet"]["problems"] == ["expected 8 ups on the sheet, found 6"]
+
+
+@pytest.fixture(scope="module")
+def outlined(tmp_path_factory) -> Path:
+    """Like a real prepress page: a table above the carton, a dieline, text as shapes (no text layer),
+    and a sheet of 4 upside-down ups where up 2 has a hickey and every up has an unexpected code."""
+    import cv2
+    import numpy as np
+    import pymupdf
+
+    from printinspect.imageio import imwrite, rasterize_pdf
+
+    out = tmp_path_factory.mktemp("outlined")
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=360)
+    page.draw_rect(pymupdf.Rect(10, 10, 390, 40), color=(0, 0, 0), width=1)  # colour table
+    page.draw_rect(pymupdf.Rect(40, 70, 360, 340), color=(0.14, 0.12, 0.12), fill=(0, 0.6, 0.3), width=0.5)
+    rng = np.random.default_rng(3)
+    for row in range(9):  # "text": rows of small dark shapes
+        x = 60.0
+        while x < 300:
+            w = float(rng.uniform(2, 6))
+            page.draw_rect(pymupdf.Rect(x, 90 + row * 18, x + w, 98 + row * 18), color=None, fill=(0.1, 0.1, 0.1))
+            x += w + float(rng.uniform(2, 4))
+    doc.save(out / "design.pdf")
+    art = rasterize_pdf(out / "design.pdf", 300)
+    y0, y1, x0, x1 = round(70 * 300 / 72), round(340 * 300 / 72), round(40 * 300 / 72), round(360 * 300 / 72)
+    carton = art[y0:y1, x0:x1].copy()
+    # the code: printed on every up in the empty lower right corner, never in the design
+    cv2.putText(carton, "FS462", (carton.shape[1] - 170, carton.shape[0] - 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (25, 25, 25), 2)
+    h, w = carton.shape[:2]
+    sheet = np.full((2 * h + 90, 2 * w + 90, 3), 255, np.uint8)
+    for i in range(4):
+        up = carton.copy()
+        if i == 1:
+            cv2.circle(up, (w // 2 + 100, h - 70), 4, (235, 235, 235), -1)  # hickey on up 2
+        r, c = divmod(i, 2)
+        sheet[30 + r * (h + 30):30 + r * (h + 30) + h, 30 + c * (w + 30):30 + c * (w + 30) + w] = cv2.rotate(up, cv2.ROTATE_180)
+    sheet = cv2.GaussianBlur(sheet, (0, 0), 0.8)
+    imwrite(out / "sheet.png", cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR))
+    return out
+
+
+def test_outlined_design_on_a_sheet(outlined: Path, tmp_path: Path) -> None:
+    code = main([str(outlined / "design.pdf"), str(outlined / "sheet.png"), "-o", str(tmp_path), "--sheet", "--ups", "4"])
+    res = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert code == 1
+    assert res["sheet"]["found_ups"] == 4 and all(u["rotation"] == 180 for u in res["sheet"]["ups"])
+    assert res["text"]["live_words"] == 0 and res["text"]["words"] > 5  # blocks from the image
+    assert res["design_area"]["dieline_ignored"]
+    extra = [f for f in res["text"]["flags"] if f["kind"] == "extra print"]
+    assert {f["up"] for f in extra} == {0, 2}, extra  # the code once for all ups; the hickey on up 2

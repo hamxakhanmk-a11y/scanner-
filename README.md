@@ -99,6 +99,32 @@ reports the detection rate per defect type and font size. Results on the synthet
 | False alarms on a clean sheet | 2 | 0 |
 | Original app (scanner defaults, before v0.2) | 5% overall | – |
 
+### Real sheets (v0.3)
+
+Tuned on a real job: 15 ups at 300 DPI, Contex SD One MF, design exported with text as outlines.
+
+- The carton is isolated from the page's tables and white space; the dieline is ignored.
+- Text and graphics are split into blocks from the design image, so outlined text is checked in
+  any language (characters can only be named for live text).
+- Each block is searched for individually, because printed elements can sit 1-4 mm from the
+  design. Those are reported as moved and don't fail the sheet.
+- **Ups against their median** finds one-up faults. **The design against the median** finds what
+  is wrong on every up, reported once. **Local contrast where the design is empty** finds extra
+  printing.
+
+`scripts/bench_real.py DESIGN.pdf SHEET.tif --ups N` plants defects into a copy of a real scan.
+Result on that job at 300 DPI, default settings:
+
+| Planted in the real scan | Caught |
+|---|---|
+| On all ups: erased character / erased small dot | 13/13, 10/10 |
+| On one up: erased character / erased small dot | 6/6, 4/4 |
+| On one up: ink spot 0.3 mm / 0.2 mm | 7/7, 5/7 |
+| On one up: void 0.2 mm inside a stroke | 2/7 |
+
+Characters were erased, not replaced, and one job isn't a validation. Client artwork stays out
+of the repo (`bench_text/` is ignored).
+
 ## Testing
 
 ```sh

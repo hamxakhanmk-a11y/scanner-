@@ -54,6 +54,41 @@ def rasterize_pdf(pdf_path: Path, dpi: int = 300, page: int = 0, supersample: in
         return arr.copy()  # detach from pixmap buffer
 
 
+def dieline_mask(pdf_path: Path, shape: tuple[int, int], dpi: int, page: int = 0, pad_px: int = 4) -> np.ndarray | None:
+    """uint8 0/255 mask of the cutting lines on the design page (they are never printed).
+
+    CorelDRAW exports put the dieline as thin dark strokes (~0.5 pt) around the panels. Returns
+    None if the page has none. pad_px allows for the alignment error along the line."""
+    s = dpi / 72.0
+    mask = np.zeros(shape, np.uint8)
+    found = False
+    with pymupdf.open(pdf_path) as doc:
+        for g in doc[page].get_drawings():
+            col, width = g.get("color"), g.get("width") or 0
+            if not col or max(col) > 0.3 or not 0.4 <= width <= 0.6:
+                continue
+            thick = max(1, round(width * s) + 2 * pad_px)
+            for item in g["items"]:
+                pts = []
+                if item[0] == "l":
+                    pts = [item[1], item[2]]
+                elif item[0] == "re":
+                    r = item[1]
+                    pts = [r.tl, r.tr, r.br, r.bl, r.tl]
+                elif item[0] == "qu":
+                    q = item[1]
+                    pts = [q.ul, q.ur, q.lr, q.ll, q.ul]
+                elif item[0] == "c":
+                    p0, p1, p2, p3 = item[1:5]
+                    pts = [p0 * (1 - t) ** 3 + p1 * 3 * t * (1 - t) ** 2 + p2 * 3 * t * t * (1 - t) + p3 * t ** 3
+                           for t in np.linspace(0, 1, 16).tolist()]
+                if pts:
+                    arr = np.array([[round(p.x * s), round(p.y * s)] for p in pts], np.int32)
+                    cv2.polylines(mask, [arr], False, 255, thick)
+                    found = True
+    return mask if found else None
+
+
 def load_scan(path: Path) -> np.ndarray:
     """Load a scan (TIFF/PNG/JPEG) as RGB uint8 (H, W, 3).
 
