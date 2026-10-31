@@ -163,7 +163,35 @@ def create_app(data_dir: Path, start_worker: bool = True) -> FastAPI:
             result = json.loads((out / "result.json").read_text(encoding="utf-8"))
         if (out / "run.log").exists():
             log_text = (out / "run.log").read_text(encoding="utf-8", errors="replace")
-        return templates.TemplateResponse(request, "job.html", {"job": job, "result": result, "log": log_text})
+        expected = store.expected(job) if (store.job_dir(job_id) / job.ref_file).exists() else []
+        return templates.TemplateResponse(request, "job.html", {"job": job, "result": result, "log": log_text,
+                                                                "expected": expected})
+
+    @app.post("/jobs/{job_id}/expected")
+    def mark_expected(job_id: str, source: str = Form(...), index: int = Form(...)):
+        """Mark a flag from this job's result as an intended difference for this design."""
+        job = _get_job(job_id)
+        result = json.loads((store.job_dir(job_id) / "out" / "result.json").read_text(encoding="utf-8"))
+        items = result.get("regions", []) if source == "region" else result.get("text", {}).get("flags", [])
+        if source not in ("region", "text") or not 0 <= index < len(items):
+            raise HTTPException(400, "no such flag")
+        f = items[index]
+        if f.get("up"):  # a fault on one up is never "intended"
+            raise HTTPException(400, "only differences found on all ups can be marked as expected")
+        mm = 25.4 / result["dpi"]
+        areas = store.expected(job)
+        areas.append({"id": store.new_id(), "x_mm": round(f["x"] * mm, 2), "y_mm": round(f["y"] * mm, 2),
+                      "w_mm": round(f["w"] * mm, 2), "h_mm": round(f["h"] * mm, 2),
+                      "what": f.get("message", "Other difference"), "job": job.name,
+                      "marked_at": datetime.now().isoformat(timespec="seconds")})
+        store.save_expected(job, areas)
+        return RedirectResponse(f"/jobs/{job_id}#expected", status_code=303)
+
+    @app.post("/jobs/{job_id}/expected/{area_id}/delete")
+    def unmark_expected(job_id: str, area_id: str):
+        job = _get_job(job_id)
+        store.save_expected(job, [a for a in store.expected(job) if a["id"] != area_id])
+        return RedirectResponse(f"/jobs/{job_id}#expected", status_code=303)
 
     @app.get("/jobs/{job_id}/status")
     def job_status(job_id: str):

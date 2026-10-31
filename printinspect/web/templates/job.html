@@ -108,6 +108,10 @@
           <span>{{ f.message }}</span>
           <span class="muted" dir="auto">Line: {{ f.line[:90] }}{% if f.line | length > 90 %}…{% endif %}</span>
           <span class="muted">at {{ "%.1f" | format(f.x_mm) }}, {{ "%.1f" | format(f.y_mm) }} mm</span>
+          {% if not f.up %}<form method="post" action="/jobs/{{ job.id }}/expected" class="mark-expected" onsubmit="return confirm('This area will not be checked on future inspections of this design. Mark it as expected?')">
+            <input type="hidden" name="source" value="text"><input type="hidden" name="index" value="{{ loop.index0 }}">
+            <button type="submit" class="small">Mark as expected</button>
+          </form>{% endif %}
         </figcaption>
       </figure>
       {% endfor %}
@@ -138,6 +142,10 @@
           <span>at {{ "%.1f" | format(r.x_mm) }}, {{ "%.1f" | format(r.y_mm) }} mm</span>
           <span class="muted">{{ "%.1f" | format(r.w_mm) }} × {{ "%.1f" | format(r.h_mm) }} mm</span>
           <span class="muted">ΔE {{ "%.0f" | format(r.max_de) }}</span>
+          {% if not r.up %}<form method="post" action="/jobs/{{ job.id }}/expected" class="mark-expected" onsubmit="return confirm('This area will not be checked on future inspections of this design. Mark it as expected?')">
+            <input type="hidden" name="source" value="region"><input type="hidden" name="index" value="{{ loop.index0 }}">
+            <button type="submit" class="small">Mark as expected</button>
+          </form>{% endif %}
         </figcaption>
       </figure>
       {% endfor %}
@@ -145,6 +153,27 @@
     {% if result.regions | length > 100 %}<p class="muted small">Showing the 100 most severe of {{ result.regions | length }}.</p>{% endif %}
   </section>
   {% endif %}
+{% endif %}
+
+{% if not job.active and (expected or (result and result.expected_areas)) %}
+<section class="card" id="expected">
+  <h2>Marked as expected: not checked</h2>
+  <p class="muted small">Intended differences for this design file. These areas, plus a 2 mm margin, are not checked on any inspection of it, so a real error there would not be found.{% if result and (result.expected_areas or []) | length != expected | length %} <strong>The list changed: run again to apply it.</strong>{% endif %}</p>
+  <table class="jobs">
+    <thead><tr><th>Difference</th><th>Position</th><th>Size</th><th>Marked</th><th></th></tr></thead>
+    <tbody>
+    {% for a in expected %}
+      <tr style="cursor:default">
+        <td>{{ a.what }}</td>
+        <td class="muted nowrap">{{ "%.1f" | format(a.x_mm) }}, {{ "%.1f" | format(a.y_mm) }} mm</td>
+        <td class="muted nowrap">{{ "%.1f" | format(a.w_mm) }} × {{ "%.1f" | format(a.h_mm) }} mm</td>
+        <td class="muted nowrap">{{ a.marked_at | when }}</td>
+        <td><form method="post" action="/jobs/{{ job.id }}/expected/{{ a.id }}/delete"><button type="submit" class="small">Remove</button></form></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
 {% endif %}
 
 {% if not job.active %}

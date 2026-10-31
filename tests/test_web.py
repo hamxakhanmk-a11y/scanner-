@@ -112,3 +112,22 @@ def test_sheet_job_shows_each_up(client: TestClient, samples: Path, tmp_path: Pa
     assert "Ups on the sheet" in page and "Found 2 ups (expected 2)" in page
     assert "Up 2 · T1" in page and "Up 1 · T" not in page
     assert client.get(f"/jobs/{job_id}/out/crops/up2_text_1.jpg").status_code == 200
+
+
+def test_mark_expected_applies_on_rerun_and_can_be_removed(client: TestClient, samples: Path) -> None:
+    job_id = _submit(client, samples / "reference.pdf", samples / "scan_defects.tif")
+    _wait(client, job_id)
+    before = client.get(f"/jobs/{job_id}").text.count("Mark as expected")
+    assert before > 1
+    assert client.post(f"/jobs/{job_id}/expected", data={"source": "region", "index": 0}, follow_redirects=False).status_code == 303
+    assert client.post(f"/jobs/{job_id}/expected", data={"source": "region", "index": 999}).status_code == 400
+    assert "run again to apply" in client.get(f"/jobs/{job_id}").text
+    new_id = client.post(f"/jobs/{job_id}/rerun", data={"mode": "scanner"}, follow_redirects=False).headers["location"].rsplit("/", 1)[-1]
+    _wait(client, new_id)
+    page = client.get(f"/jobs/{new_id}").text
+    assert "Marked as expected: not checked" in page and "run again to apply" not in page
+    assert page.count("Mark as expected") == before - 1
+    job = client.app.state.store.get(new_id)
+    area = client.app.state.store.expected(job)[0]["id"]
+    client.post(f"/jobs/{new_id}/expected/{area}/delete")
+    assert client.app.state.store.expected(job) == []

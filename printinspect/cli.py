@@ -6,6 +6,7 @@ Exit codes: 0 = pass (no regions), 1 = fail (regions flagged), 2 = error.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 from dataclasses import replace
@@ -83,6 +84,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the scan is a full sheet with several ups of the design: find and check each one")
     p.add_argument("--ups", type=int, default=None,
                    help="with --sheet: how many ups the sheet should have (a different count fails the sheet)")
+    p.add_argument("--expected", type=Path, default=None,
+                   help="JSON list of areas (x_mm, y_mm, w_mm, h_mm on the design page) where a difference is "
+                        "intended: they are not checked, and are listed in the result")
     p.add_argument("--up-mass", type=float, default=1.0,
                    help="sheet mode: ink difference between one up and the others that is flagged, px² at 300 DPI")
     p.add_argument("--no-text", action="store_true", help="skip the character-level text check")
@@ -172,6 +176,12 @@ def run(args: argparse.Namespace, argv_override: list[str] | None = None) -> int
                 ignore = cv2.resize(ignore, (ref.shape[1], ref.shape[0]), interpolation=cv2.INTER_NEAREST)
             ignore = np.where(ignore > 127, 255, 0).astype(np.uint8)
 
+        expected = _load_expected(args.expected, ref.shape[:2], args.dpi)
+        args.expected_mask = expected[1]
+        if expected[0]:
+            result["expected_areas"] = expected[0]
+            ignore = expected[1] if ignore is None else cv2.bitwise_or(ignore, expected[1])
+            log.info("%d area(s) marked as expected: not checked", len(expected[0]))
         # Design pages carry tables and white space around the carton, and a dieline that is
         # never printed: compare only the carton itself, and report what was left out.
         carton = None
@@ -254,6 +264,11 @@ def _inspect_one(ref: np.ndarray, scan: np.ndarray, ignore: np.ndarray | None, a
     words, n_live = [], 0
     if args.reference.suffix.lower() == ".pdf" and not args.no_text:
         words = extract_words(args.reference, args.page)
+        if args.expected_mask is not None:  # e.g. a proof date on the design that is never printed
+            s_ = args.dpi / 72.0
+            words = [w for w in words if not args.expected_mask[
+                min(args.expected_mask.shape[0] - 1, round((w.bbox[1] + w.bbox[3]) / 2 * s_)),
+                min(args.expected_mask.shape[1] - 1, round((w.bbox[0] + w.bbox[2]) / 2 * s_))]]
         n_live = len(words)
         if ref_mask is not None:
             words = words + blocks_from_design(ref, ref_mask, ignore, args.dpi, words)
@@ -317,6 +332,44 @@ def _inspect_one(ref: np.ndarray, scan: np.ndarray, ignore: np.ndarray | None, a
         log.info("%stext %2d  at (%d,%d) %dx%d px  [%.1f,%.1f mm]  %s", label, f.id, f.x, f.y, f.w, f.h,
                  f.x_mm, f.y_mm, f.message)
     return out
+
+
+def _load_expected(path: Path | None, shape: tuple[int, int], dpi: int, pad_mm: float = 2.0) -> tuple[list, np.ndarray | None]:
+    """Areas marked as intended differences. The margin allows for ups sitting a little apart."""
+    if path is None or not path.exists():
+        return [], None
+    areas = json.loads(path.read_text(encoding="utf-8"))
+    if not areas:
+        return [], None
+    mask = np.zeros(shape, np.uint8)
+    px = dpi / 25.4
+    for a in areas:
+        x0, y0 = round((a["x_mm"] - pad_mm) * px), round((a["y_mm"] - pad_mm) * px)
+        x1, y1 = round((a["x_mm"] + a["w_mm"] + pad_mm) * px), round((a["y_mm"] + a["h_mm"] + pad_mm) * px)
+        mask[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = 255
+    return areas, mask
+
+
+def _common_regions(regions: list[dict], ups: list[dict], dpi: int) -> list[dict]:
+    """A difference found at the same spot on half the ups or more is shown once, as "All ups"."""
+    n = sum(u["status"] != "error" for u in ups)
+    if n < 3:
+        return regions
+    near = round(12 * dpi / 300)
+
+    def same(a: dict, b: dict) -> bool:  # overlap, not centres: a long edge's measured length varies
+        return (a["x"] - near < b["x"] + b["w"] and b["x"] - near < a["x"] + a["w"] and
+                a["y"] - near < b["y"] + b["h"] and b["y"] - near < a["y"] + a["h"])
+
+    out, common = [], []
+    for r in regions:
+        if 2 * len({o["up"] for o in regions if same(r, o)}) < n:
+            out.append(r)
+        elif not any(same(r, c) for c in common):
+            common.append(r)
+    for i, r in enumerate(common, 1):
+        r.update(up=0, label=f"All ups · #{i}")
+    return common + out
 
 
 def _sheet_extra_print(ref: np.ndarray, pending: list, ignore: np.ndarray | None, carton: np.ndarray,
@@ -425,6 +478,11 @@ def _inspect_sheet(ref: np.ndarray, sheet: np.ndarray, ignore: np.ndarray | None
             text["unchecked"] += [f"up {up.index}: {w}" for w in tp["unchecked"]]
             if "warning" in tp:
                 text["warning"] = tp["warning"]
+    regions = _common_regions(regions, sheet_info["ups"], args.dpi)
+    for u in sheet_info["ups"]:  # an up fails for its own faults; shared ones fail the sheet
+        if u["status"] != "error":
+            own = sum(r.get("up") == u["index"] for r in regions) + sum(f.get("up") == u["index"] for f in text["flags"])
+            u.update(status="fail" if own else "pass", region_count=own)
     if pending and sheet_words:
         with m.stage("sheet_text"):
             _sheet_text(ref, pending, sheet_words, sheet_live, ignore, args, out_dir, text, sheet_info)
@@ -448,6 +506,7 @@ def _inspect_sheet(ref: np.ndarray, sheet: np.ndarray, ignore: np.ndarray | None
         save_sheet_overview(out_dir, sheet, sheet_info["ups"])
     result.update(sheet=sheet_info, regions=regions, text=text,
                   region_count=len(regions) + len(text["flags"]))
-    status = "fail" if problems or text["flags"] or any(u["status"] != "pass" for u in sheet_info["ups"]) else "pass"
+    status = "fail" if problems or regions or text["flags"] or any(u["status"] != "pass" for u in sheet_info["ups"]) \
+        else "pass"
     result["status"] = status
     return status

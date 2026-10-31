@@ -30,6 +30,9 @@ def build_command(store: Store, job_id: str) -> list[str]:
            "-o", str(d / "out"), "--save-crops",
            "--page", str(s.get("page", 0)), "--scan-page", str(s.get("scan_page", 0)),
            "--dpi", str(s.get("dpi", 300))]
+    expected = store.expected_path(job)
+    if expected.exists():
+        cmd += ["--expected", str(expected)]
     if s.get("mode") == "photo":
         cmd.append("--photo")
     if s.get("sheet"):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import secrets
 import sqlite3
 from dataclasses import dataclass, field
@@ -63,6 +64,14 @@ class Job:
         return "scanner, full sheet" if self.settings.get("sheet") else "scanner"
 
 
+def _file_hash(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 class Store:
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = data_dir
@@ -82,6 +91,19 @@ class Store:
         d = dict(r)
         d["settings"] = json.loads(d["settings"])
         return Job(**d)
+
+    def expected_path(self, job: "Job") -> Path:
+        """Expected areas belong to the design file itself, so re-uploads of it share them."""
+        return self.data_dir / "expected" / f"{_file_hash(self.job_dir(job.id) / job.ref_file)}.json"
+
+    def expected(self, job: "Job") -> list[dict]:
+        p = self.expected_path(job)
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else []
+
+    def save_expected(self, job: "Job", areas: list[dict]) -> None:
+        p = self.expected_path(job)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(areas, indent=1), encoding="utf-8")
 
     def job_dir(self, job_id: str) -> Path:
         return self.jobs_dir / job_id

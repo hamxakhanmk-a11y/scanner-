@@ -244,3 +244,18 @@ def test_outlined_design_on_a_sheet(outlined: Path, tmp_path: Path) -> None:
     assert res["design_area"]["dieline_ignored"]
     extra = [f for f in res["text"]["flags"] if f["kind"] == "extra print"]
     assert {f["up"] for f in extra} == {0, 2}, extra  # the code once for all ups; the hickey on up 2
+
+
+def test_expected_area_is_not_flagged_and_is_listed(outlined: Path, tmp_path: Path) -> None:
+    ref, scan = str(outlined / "design.pdf"), str(outlined / "sheet.png")
+    main([ref, scan, "-o", str(tmp_path / "a"), "--sheet", "--ups", "4"])
+    res = json.loads((tmp_path / "a" / "result.json").read_text(encoding="utf-8"))
+    code = next(f for f in res["text"]["flags"] if f["kind"] == "extra print" and f["up"] == 0)
+    mm = 25.4 / res["dpi"]
+    area = {"x_mm": code["x"] * mm, "y_mm": code["y"] * mm, "w_mm": code["w"] * mm, "h_mm": code["h"] * mm}
+    (tmp_path / "expected.json").write_text(json.dumps([area]), encoding="utf-8")
+    assert main([ref, scan, "-o", str(tmp_path / "b"), "--sheet", "--ups", "4", "--expected", str(tmp_path / "expected.json")]) == 1
+    res = json.loads((tmp_path / "b" / "result.json").read_text(encoding="utf-8"))
+    extra = [f for f in res["text"]["flags"] if f["kind"] == "extra print"]
+    assert {f["up"] for f in extra} == {2}, extra  # the code is accepted; the hickey still fails up 2
+    assert len(res["expected_areas"]) == 1
