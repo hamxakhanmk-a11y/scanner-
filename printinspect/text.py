@@ -172,6 +172,24 @@ def blocks_from_design(ref_rgb: np.ndarray, mask: np.ndarray, ignore: np.ndarray
     return out
 
 
+def _best_channel(ref: np.ndarray, soft: np.ndarray | None, k: float) -> int:
+    """The colour channel in which to compare a block: the widest range outside its pictures, unless
+    most of the content hardly shows in that channel. Next to something white the red channel has
+    the widest range, yet black text on green hardly shows in it, so that text would go unchecked."""
+    soft = soft if soft is not None and soft.mean() < 0.5 else None  # a block that is mainly a picture
+    plain = ref[~soft] if soft is not None else ref.reshape(-1, 3)
+    widest = int(np.argmax(np.percentile(plain, 97, axis=0) - np.percentile(plain, 3, axis=0)))
+    size = max(3, round(51 * k)) | 1
+    d = np.stack([cv2.absdiff(ref[..., c], cv2.medianBlur(ref[..., c], size)) for c in range(3)], axis=-1)
+    ink = d.max(axis=-1) > 35
+    if soft is not None and (ink & ~soft).any():
+        ink &= ~soft
+    if not ink.any():
+        return widest
+    shown = np.median(d[ink], axis=0)
+    return widest if shown[widest] >= 0.5 * shown.max() else int(np.argmax(shown))
+
+
 def _subpixel(res: np.ndarray, x: int, y: int) -> tuple[float, float]:
     def peak(a: float, b: float, c: float) -> float:
         d = a - 2 * b + c
@@ -232,9 +250,12 @@ class RefRenderer:
         self.doc.close()
 
 
-def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray, valid: np.ndarray, words: list[Word],
+def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray | None, valid: np.ndarray | None, words: list[Word],
                dpi: int, params: TextParams | None = None, renderer: RefRenderer | None = None,
-               ignore: np.ndarray | None = None) -> TextResult:
+               ignore: np.ndarray | None = None, combined: dict[int, np.ndarray] | None = None,
+               photos: np.ndarray | None = None) -> TextResult:
+    """`combined` replaces the scan: for each word index, its own lined-up print, padded by the search range.
+    Inside `photos` only differences of about 10 px and up count: a printed picture never matches its file exactly."""
     p = params or TextParams()
     s = dpi / 72.0
     k = dpi / 300.0
@@ -253,17 +274,16 @@ def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray, valid: np.ndarray, wor
         x1 = int(np.ceil(wd.bbox[2] * s)) + margin
         y1 = int(np.ceil(wd.bbox[3] * s)) + margin
         if x0 - search < 0 or y0 - search < 0 or x1 + search > W or y1 + search > H or \
-                valid[y0:y1, x0:x1].min() == 0:
+                (wi not in combined if combined is not None else valid[y0:y1, x0:x1].min() == 0):
             unchecked.append(wd.text or f"block at {x0 * 25.4 / dpi:.0f}, {y0 * 25.4 / dpi:.0f} mm")
             continue
         ref = (renderer.window(x0, y0, x1, y1) if renderer is not None and renderer.ok
                else ref_rgb[y0:y1, x0:x1]).astype(np.float32)
-        # Channel where this text stands out most from its background.
-        lo = np.percentile(ref.reshape(-1, 3), 3, axis=0)
-        hi = np.percentile(ref.reshape(-1, 3), 97, axis=0)
-        c = int(np.argmax(hi - lo))
+        soft_win = None if photos is None else photos[y0:y1, x0:x1] > 0
+        c = _best_channel(ref_rgb[y0:y1, x0:x1], soft_win, k)
         R = ref[..., c]
-        S_big = scan_rgb[y0 - search:y1 + search, x0 - search:x1 + search, c].astype(np.float32)
+        S_big = (combined[wi][..., c] if combined is not None else
+                 scan_rgb[y0 - search:y1 + search, x0 - search:x1 + search, c]).astype(np.float32)
 
         if R.std() < 1.0:  # nothing printed in the design here (e.g. a space-only "word")
             continue
@@ -282,7 +302,8 @@ def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray, valid: np.ndarray, wor
             continue
 
         # Ink coverage, each image from its own paper / ink levels (robust to tone and paper tint).
-        paper_r, ink_r = float(np.percentile(R, 97)), float(np.percentile(R, 3))
+        plain = R if soft_win is None or soft_win.mean() >= 0.5 else R[~soft_win]  # pictures don't set the levels
+        paper_r, ink_r = float(np.percentile(plain, 97)), float(np.percentile(plain, 3))
         cr = _coverage(R, paper_r, ink_r)
         core = cv2.erode((cr > 0.6).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
         bg = cv2.erode((cr < 0.1).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
@@ -313,6 +334,9 @@ def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray, valid: np.ndarray, wor
         found: list[TextFlag] = []
         for kind, v in (("missing ink", -res_ - allow), ("extra ink", res_ - allow)):
             v = np.maximum(v, 0)
+            if soft_win is not None and soft_win.any():
+                coarse = cv2.GaussianBlur(res_ if kind == "extra ink" else -res_, (0, 0), 3 * k) - 0.35
+                v[soft_win] = np.maximum(coarse[soft_win], 0)
             v[:rim], v[-rim:], v[:, :rim], v[:, -rim:] = 0, 0, 0, 0
             if ignore is not None:
                 v[ignore[y0:y1, x0:x1] > 0] = 0
@@ -324,6 +348,9 @@ def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray, valid: np.ndarray, wor
             for i in range(1, n):
                 mass = float(local[lab == i].max())
                 bx, by, bw, bh = (int(q) for q in st[i, :4])
+                if _explained_by_shift(pred, cs, allow, 1 if kind == "extra ink" else -1, (bx, by, bw, bh),
+                                       min_mass, sig, area, k):
+                    continue
                 found.append(_char_flag(kind, wd, s, x0, y0, bx, by, bw, bh, mass / (k * k), corr))
         merged = _merge(found, wd, s, gap=10 ** 6)  # one flag per word, naming every affected character
         flags.extend(merged)
@@ -356,6 +383,33 @@ def _moved(placed: list[tuple[int, float, float]], words: list[Word], s: float, 
                         "x_mm": round(b[0] * s * 25.4 / dpi, 1), "y_mm": round(b[1] * s * 25.4 / dpi, 1),
                         "moved_mm": round(d, 1)})
     return out
+
+
+def _explained_by_shift(want: np.ndarray, got: np.ndarray, allow: np.ndarray, sign: int, box: tuple[int, int, int, int],
+                        mass: float, sig: float, area: float, k: float) -> bool:
+    """Does a difference vanish when just its surroundings are lined up again?
+
+    Paper stretch and press movement shift small areas by a pixel or so within a block, which
+    leaves slivers along edges. The shift is fitted on the whole patch, so ink that is really
+    missing or extra stays different: no shift can make it appear or disappear."""
+    x, y, w, h = box
+    pad, reach = round(14 * k), max(2, round(6 * k))
+    x0, y0 = max(0, x - pad), max(0, y - pad)
+    x1, y1 = min(want.shape[1], x + w + pad), min(want.shape[0], y + h + pad)
+    A = want[y0:y1, x0:x1]
+    if A.std() < 0.02 or min(A.shape) < 7:  # nothing around it to line up on
+        return False
+    t0, l0 = reach - min(reach, y0), reach - min(reach, x0)
+    b0, r0 = reach - min(reach, want.shape[0] - y1), reach - min(reach, want.shape[1] - x1)
+    big = cv2.copyMakeBorder(got[max(0, y0 - reach):y1 + reach, max(0, x0 - reach):x1 + reach],
+                             t0, b0, l0, r0, cv2.BORDER_REPLICATE)
+    res = cv2.matchTemplate(big, A, cv2.TM_CCOEFF_NORMED)
+    _, _, _, loc = cv2.minMaxLoc(res)
+    ox, oy = _subpixel(res, *loc)
+    moved = cv2.warpAffine(big, np.float32([[1, 0, ox], [0, 1, oy]]), (A.shape[1], A.shape[0]),
+                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+    v = np.maximum(sign * (moved - A) - allow[y0:y1, x0:x1], 0)
+    return float((cv2.GaussianBlur(v, (0, 0), sig) * area).max()) < mass
 
 
 def _char_flag(kind: str, wd: Word, s: float, x0: int, y0: int, bx: int, by: int, bw: int, bh: int,
@@ -416,15 +470,58 @@ def _predict_print(cr: np.ndarray, cs: np.ndarray, k: float, use: np.ndarray | N
 
 @dataclass
 class SheetCheck:
-    canvas: np.ndarray                 # the sheet's combined print, in design coordinates
-    covered: np.ndarray                # uint8 0/255: where the canvas holds combined print
+    combined: dict[int, np.ndarray]    # word index -> the sheet's combined print of it, padded by the search range
     moved: list[dict]                  # blocks printed away from their design position
     up_flags: dict[int, list[TextFlag]]  # index into the ups list -> where that up differs from the others
 
 
+def _follow_neighbours(ref_rgb: np.ndarray, warped: list[np.ndarray], words: list[Word], s: float, search: int,
+                       margin: int, photos: np.ndarray | None) -> dict[int, dict[int, tuple[int, int]]]:
+    """Where to look for a block too small to find on its own: where the big blocks around it went.
+
+    A tiny mark can't be told from the print's other marks, and a whole section can sit further
+    from the design than the search reaches. Returns word index -> up index -> expected offset."""
+    H, W = ref_rgb.shape[:2]
+    found: list[tuple[float, float, float, np.ndarray]] = []  # centre, size, offset per up (nan = not found well)
+    weak = []
+    for wi, wd in enumerate(words):
+        x0, y0 = int(np.floor(wd.bbox[0] * s)) - margin, int(np.floor(wd.bbox[1] * s)) - margin
+        x1, y1 = int(np.ceil(wd.bbox[2] * s)) + margin, int(np.ceil(wd.bbox[3] * s)) + margin
+        if x0 - search < 0 or y0 - search < 0 or x1 + search > W or y1 + search > H:
+            continue
+        ref = ref_rgb[y0:y1, x0:x1].astype(np.float32)
+        c = _best_channel(ref_rgb[y0:y1, x0:x1], None if photos is None else photos[y0:y1, x0:x1] > 0, s / (300 / 72))
+        if ref[..., c].std() < 1.0:
+            continue
+        offs, corrs = np.full((len(warped), 2), np.nan), []
+        for ui, w_img in enumerate(warped):
+            big = w_img[y0 - search:y1 + search, x0 - search:x1 + search, c].astype(np.float32)
+            _, corr, _, loc = cv2.minMaxLoc(cv2.matchTemplate(big, ref[..., c], cv2.TM_CCOEFF_NORMED))
+            corrs.append(corr)
+            if corr >= 0.8:
+                offs[ui] = (loc[0] - search, loc[1] - search)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        if np.median(corrs) < 0.6:
+            weak.append((wi, cx, cy))
+        elif (x1 - x0) * (y1 - y0) >= 2500 * (s / (300 / 72)) ** 2:
+            found.append((cx, cy, offs))
+    out: dict[int, dict[int, tuple[int, int]]] = {}
+    for wi, cx, cy in weak:
+        reach = 200 * s / (300 / 72)
+        near = [f for f in sorted(found, key=lambda f: np.hypot(f[0] - cx, f[1] - cy))[:5]
+                if np.hypot(f[0] - cx, f[1] - cy) <= reach]
+        hints = {}
+        for ui in range(len(warped)):
+            o = np.array([f[2][ui] for f in near if np.isfinite(f[2][ui]).all()]).reshape(-1, 2)
+            if len(o) >= 2:
+                hints[ui] = (round(float(np.median(o[:, 0]))), round(float(np.median(o[:, 1]))))
+        out[wi] = hints
+    return out
+
+
 def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.ndarray], words: list[Word], dpi: int,
                 params: TextParams, ignore: np.ndarray | None = None, up_mass: float = 1.0,
-                up_excess: float = 0.25) -> SheetCheck:
+                up_excess: float = 0.25, photos: np.ndarray | None = None) -> SheetCheck:
     """Use the sheet's repetition: compare the ups with each other and build their combined print.
 
     Each block is found on every up and lined up. The pixel-wise median is the sheet's combined
@@ -441,19 +538,25 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
     mass_px, sig = up_mass * k * k, params.blur_sigma * k
     area = 2 * np.pi * sig * sig
     rim = max(2, round(2 * k))
-    canvas = warped[0].copy()
-    covered = np.zeros((H, W), np.uint8)
+    near = max(2, round(TextParams().search_px * k))  # what check_text searches in the combined print
+    combined: dict[int, np.ndarray] = {}
     placed: list[tuple[int, float, float]] = []
     up_flags: dict[int, list[TextFlag]] = {}
-    inner_paste = []
+    base_search, hints = search, _follow_neighbours(ref_rgb, warped, words, s, search, margin, photos)
+    hint_px = max(2, round(6 * k))
     for wi, wd in enumerate(words):
         x0, y0 = int(np.floor(wd.bbox[0] * s)) - margin, int(np.floor(wd.bbox[1] * s)) - margin
         x1, y1 = int(np.ceil(wd.bbox[2] * s)) + margin, int(np.ceil(wd.bbox[3] * s)) + margin
-        if x0 - search < 0 or y0 - search < 0 or x1 + search > W or y1 + search > H:
+        if x0 - base_search < 0 or y0 - base_search < 0 or x1 + base_search > W or y1 + base_search > H:
             continue
+        hint = hints.get(wi, {})
+        search = base_search
+        if hint and x0 - 2 * base_search >= 0 and y0 - 2 * base_search >= 0 and \
+                x1 + 2 * base_search <= W and y1 + 2 * base_search <= H:
+            search = 2 * base_search  # may lie beyond the normal reach, with the blocks around it
         ref = ref_rgb[y0:y1, x0:x1].astype(np.float32)
-        lo, hi = np.percentile(ref.reshape(-1, 3), 3, axis=0), np.percentile(ref.reshape(-1, 3), 97, axis=0)
-        c = int(np.argmax(hi - lo))
+        soft_win = None if photos is None else photos[y0:y1, x0:x1] > 0
+        c = _best_channel(ref_rgb[y0:y1, x0:x1], soft_win, k)
         R = ref[..., c]
         if R.std() < 1.0:
             continue
@@ -463,6 +566,11 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
                 continue
             big = w_img[y0 - search:y1 + search, x0 - search:x1 + search]
             res = cv2.matchTemplate(big[..., c].astype(np.float32), R, cv2.TM_CCOEFF_NORMED)
+            if ui in hint and search > base_search:
+                keep = np.zeros(res.shape, bool)
+                hx, hy = hint[ui][0] + search, hint[ui][1] + search
+                keep[max(0, hy - hint_px):hy + hint_px + 1, max(0, hx - hint_px):hx + hint_px + 1] = True
+                res = np.where(keep, res, -1.0).astype(np.float32)
             _, corr, _, loc = cv2.minMaxLoc(res)
             ox, oy = _subpixel(res, *loc)
             M = _refine_affine(R, big[..., c].astype(np.float32), np.float32([[1, 0, ox], [0, 1, oy]]))
@@ -476,16 +584,19 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
         med = np.median(np.stack(stack), axis=0).astype(np.uint8)
         # Second pass: line every up up with the median itself, which is much closer than the design.
         Rm = med[..., c].astype(np.float32)
+        wide = []
         for j, ui in enumerate(members):
             big = warped[ui][y0 - search:y1 + search, x0 - search:x1 + search]
             M = _refine_affine(Rm, big[..., c].astype(np.float32),
                                np.float32([[1, 0, offs[j][0] + search], [0, 1, offs[j][1] + search]]))
             stack[j] = cv2.warpAffine(big, M, (x1 - x0, y1 - y0), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                       borderMode=cv2.BORDER_REPLICATE)
+            Mw = M.copy()
+            Mw[:, 2] -= M[:, :2] @ np.float32([near, near])
+            wide.append(cv2.warpAffine(big, Mw, (x1 - x0 + 2 * near, y1 - y0 + 2 * near),
+                                       flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE))
         med = np.median(np.stack(stack), axis=0).astype(np.uint8)
-        canvas[y0:y1, x0:x1] = med
-        covered[y0:y1, x0:x1] = 255
-        inner_paste.append((x0 + margin, y0 + margin, x1 - margin, y1 - margin, med[margin:-margin or None, margin:-margin or None]))
+        combined[wi] = np.median(np.stack(wide), axis=0).astype(np.uint8)
         placed.append((wi, float(np.median([o[0] for o in offs])), float(np.median([o[1] for o in offs]))))
         # Too few copies to tell which one is odd, or a block the print doesn't have at all (the
         # design check reports that): comparing empty paper between ups would only find noise.
@@ -493,14 +604,21 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
         if len(members) < 3 or float(np.median(corrs)) < 0.25:
             continue
         Rm = med[..., c].astype(np.float32)
-        contrast = max(float(np.percentile(Rm, 97) - np.percentile(Rm, 3)), 20.0)
+        plain = Rm if soft_win is None or soft_win.mean() >= 0.5 else Rm[~soft_win]  # pictures don't set the levels
+        contrast = max(float(np.percentile(plain, 97) - np.percentile(plain, 3)), 20.0)
+        contrast_all = max(float(np.percentile(Rm, 97) - np.percentile(Rm, 3)), 20.0)
         ign = None if ignore is None else ignore[y0:y1, x0:x1] > 0
         for j, ui in enumerate(members):
-            diff = (stack[j][..., c].astype(np.float32) - Rm) / contrast  # + = lighter than the other ups
+            got = stack[j][..., c].astype(np.float32)
+            diff = (got - Rm) / contrast  # + = lighter than the other ups
+            gx = cv2.Sobel(Rm, cv2.CV_32F, 1, 0, ksize=3) / 8 / contrast
+            gy = cv2.Sobel(Rm, cv2.CV_32F, 0, 1, ksize=3) / 8 / contrast
+            allow = np.sqrt(gx * gx + gy * gy) * params.tolerance_px + up_excess
             for kind, sign in (("missing ink", 1), ("extra ink", -1)):
-                gx = cv2.Sobel(Rm, cv2.CV_32F, 1, 0, ksize=3) / 8 / contrast
-                gy = cv2.Sobel(Rm, cv2.CV_32F, 0, 1, ksize=3) / 8 / contrast
-                v = np.maximum(sign * diff - np.sqrt(gx * gx + gy * gy) * params.tolerance_px - up_excess, 0)
+                v = np.maximum(sign * diff - allow, 0)
+                if soft_win is not None and soft_win.any():  # pictures vary between ups (screening)
+                    coarse = cv2.GaussianBlur(sign * (got - Rm) / contrast_all, (0, 0), 2 * k) - 0.35
+                    v[soft_win] = np.maximum(coarse[soft_win], 0)
                 v[:rim], v[-rim:], v[:, :rim], v[:, -rim:] = 0, 0, 0, 0
                 if ign is not None:
                     v[ign] = 0
@@ -508,12 +626,12 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
                 n, lab, st, _ = cv2.connectedComponentsWithStats((local >= mass_px).astype(np.uint8), connectivity=8)
                 for i in range(1, n):
                     bx, by, bw, bh = (int(q) for q in st[i, :4])
+                    if _explained_by_shift(Rm / contrast, got / contrast, allow, sign, (bx, by, bw, bh),
+                                           mass_px, sig, area, k):
+                        continue
                     f = _char_flag(kind, wd, s, x0, y0, bx, by, bw, bh, float(local[lab == i].max()) / (k * k), 1.0)
                     up_flags.setdefault(ui, []).append(f)
     _drop_repeated(up_flags, len(warped), round(10 * k))
-    # Margins overlap neighbouring blocks: each block's own area gets the last word.
-    for x0, y0, x1, y1, m in inner_paste:
-        canvas[y0:y1, x0:x1] = m
     px_mm = 25.4 / dpi
     for ui, fl in up_flags.items():
         fl = _dedupe(fl, [0] * len(fl), [Word("", "", [], (0, 0, 0, 0))], s)
@@ -521,7 +639,7 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
         for i, f in enumerate(fl, 1):
             f.id, f.x_mm, f.y_mm = i, round(f.x * px_mm, 2), round(f.y * px_mm, 2)
         up_flags[ui] = fl
-    return SheetCheck(canvas, covered, _moved(placed, words, s, dpi, params.moved_mm), up_flags)
+    return SheetCheck(combined, _moved(placed, words, s, dpi, params.moved_mm), up_flags)
 
 
 def extra_print(ref_rgb: np.ndarray, warped: np.ndarray, mask: np.ndarray, ignore: np.ndarray | None, dpi: int,

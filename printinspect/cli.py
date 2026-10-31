@@ -19,7 +19,7 @@ import numpy as np
 from . import __version__
 from .align import AlignmentError, align
 from .diff import DiffParams, detect
-from .imageio import dieline_mask, imread, imwrite, load_any, save_rgb
+from .imageio import dieline_mask, imread, imwrite, load_any, photo_mask, save_rgb
 from .metrics import RunMetrics
 from .photo import flatten_illumination, substrate_mask
 from .report import render_heatmap, save_preview, save_region_crops, save_sheet_overview, write_json
@@ -40,7 +40,7 @@ PHOTO_DEFAULTS = {"tolerance": 10, "blur": 3.0, "min_area": 150, "group": 20}
 # Colour drift is a separate check against the approved OK sheet.
 # Measured on a real 300 DPI sheet with planted faults: at 0.7 every erased character and decimal
 # point on all ups was caught, with fewer false alarms than 0.4 (below that real scans are noise).
-SHEET_TEXT_MASS = 0.7
+SHEET_TEXT_MASS = 1.0
 BLOCK_SEARCH_PX = 36  # how far (px at 300 DPI, ~3 mm) a text block is searched for around its design position
 SCANNER_DEFAULTS = {"tolerance": 2, "threshold": 30.0}
 DIGITAL_DEFAULTS = {"tolerance": 1, "blur": 0.7, "threshold": 4.0}
@@ -296,11 +296,13 @@ def _inspect_one(ref: np.ndarray, scan: np.ndarray, ignore: np.ndarray | None, a
                                 search_px=BLOCK_SEARCH_PX if ref_mask is not None else TextParams.search_px)
                 renderer = RefRenderer(args.reference, args.page, args.dpi)
                 try:
-                    tr = check_text(ref, al.warped, valid, words, args.dpi, tp, renderer, ignore)
+                    tr = check_text(ref, al.warped, valid, words, args.dpi, tp, renderer, ignore,
+                                    photos=photo_mask(args.reference, ref.shape[:2], args.dpi, args.page))
                 finally:
                     renderer.close()
                 text_flags = tr.flags
                 out["text"] = {"words": tr.words, "live_words": n_live, "moved": tr.moved,
+                               "pictures_coarse": photo_mask(args.reference, ref.shape[:2], args.dpi, args.page) is not None,
                                "flagged": len(tr.flags), "unchecked": tr.unchecked,
                                "params": vars(tp),
                                "flags": [f.to_dict() | {"message": f.message, "label": f"{label}T{f.id}",
@@ -407,10 +409,12 @@ def _sheet_text(ref: np.ndarray, pending: list, words: list, n_live: int, ignore
     mass = SHEET_TEXT_MASS if args.text_mass is None else args.text_mass
     tp = TextParams(min_mass=mass, min_excess=args.text_excess, tolerance_px=args.text_tol,
                     search_px=BLOCK_SEARCH_PX)
+    photos = photo_mask(args.reference, ref.shape[:2], args.dpi, args.page)
     sc = check_sheet(ref, [p[2] for p in pending], [p[3] for p in pending], words, args.dpi, tp, ignore,
-                     up_mass=args.up_mass)
+                     up_mass=args.up_mass, photos=photos)
     text["words"], text["live_words"] = len(words), n_live
     text["moved"] = sc.moved
+    text["pictures_coarse"] = photos is not None
     text["ups_compared"] = len(pending)
     for ui, (up, entry, warped, _) in enumerate(pending):
         flags = sc.up_flags.get(ui, [])
@@ -426,11 +430,11 @@ def _sheet_text(ref: np.ndarray, pending: list, words: list, n_live: int, ignore
     near = TextParams(min_mass=mass, min_excess=args.text_excess, tolerance_px=args.text_tol)
     with_render = RefRenderer(args.reference, args.page, args.dpi)
     try:
-        tr = check_text(ref, sc.canvas, sc.covered, words, args.dpi, near, with_render, ignore)
+        tr = check_text(ref, None, None, words, args.dpi, near, with_render, ignore, sc.combined, photos)
     finally:
         with_render.close()
     text["unchecked"] += tr.unchecked
-    if args.save_crops:  # show a real up: the combined print is a patchwork of aligned blocks
+    if args.save_crops:  # show a real up, not the combined print
         save_region_crops(out_dir / "crops", ref, pending[len(pending) // 2][2], tr.flags, prefix="all_text")
     text["flags"] += [f.to_dict() | {"message": f.message + " (on every up)", "up": 0, "label": f"All ups · T{f.id}",
                                      "crop": f"crops/all_text_{f.id}.jpg"} for f in tr.flags]

@@ -54,6 +54,29 @@ def rasterize_pdf(pdf_path: Path, dpi: int = 300, page: int = 0, supersample: in
         return arr.copy()  # detach from pixmap buffer
 
 
+def photo_mask(pdf_path: Path, shape: tuple[int, int], dpi: int, page: int = 0, pad_px: int = 3,
+               max_share: float = 0.2) -> np.ndarray | None:
+    """uint8 0/255 mask of pictures placed in the design PDF (photos, logos, gradients); None if none.
+
+    A printed picture is screened and tone-shifted, so it never matches its file pixel for pixel.
+    A picture covering much of the page may be a flattened design holding the text, so it is left out."""
+    s = dpi / 72.0
+    mask = np.zeros(shape, np.uint8)
+    with pymupdf.open(pdf_path) as doc:
+        pg = doc[page]
+        rot = pg.rotation_matrix if pg.rotation else None
+        page_area = abs(pg.rect)
+        for info in pg.get_image_info():
+            r = pymupdf.Rect(info["bbox"])
+            if abs(r) > max_share * page_area:
+                continue
+            if rot is not None:
+                r = r * rot
+            mask[max(0, round(r.y0 * s) - pad_px):max(0, round(r.y1 * s) + pad_px),
+                 max(0, round(r.x0 * s) - pad_px):max(0, round(r.x1 * s) + pad_px)] = 255
+    return mask if mask.any() else None
+
+
 def dieline_mask(pdf_path: Path, shape: tuple[int, int], dpi: int, page: int = 0, pad_px: int = 4) -> np.ndarray | None:
     """uint8 0/255 mask of the cutting lines on the design page (they are never printed).
 

@@ -259,3 +259,27 @@ def test_expected_area_is_not_flagged_and_is_listed(outlined: Path, tmp_path: Pa
     extra = [f for f in res["text"]["flags"] if f["kind"] == "extra print"]
     assert {f["up"] for f in extra} == {2}, extra  # the code is accepted; the hickey still fails up 2
     assert len(res["expected_areas"]) == 1
+
+
+def test_channel_shows_black_text_on_green_beside_white():
+    import numpy as np
+    from printinspect.text import _best_channel
+    a = np.zeros((120, 200, 3), np.uint8)
+    a[:] = (0, 150, 70)
+    a[:, 120:] = 255  # white beside the green gives red the widest range
+    a[40:80, 20:100] = (35, 31, 32)
+    assert _best_channel(a, None, 1.0) == 1
+
+
+def test_shift_explains_edges_but_not_missing_ink():
+    import numpy as np
+    from printinspect.text import _explained_by_shift
+    want = np.zeros((80, 80), np.float32)
+    want[20:60, 20:30] = 1
+    want[30:34, 50:54] = 1
+    shifted = np.roll(want, 2, axis=1)
+    allow = np.full(want.shape, 0.1, np.float32)
+    assert _explained_by_shift(want, shifted, allow, 1, (30, 20, 2, 40), 0.4, 0.8, 4.0, 1.0)
+    gone = want.copy()
+    gone[30:34, 50:54] = 0
+    assert not _explained_by_shift(want, gone, allow, -1, (50, 30, 4, 4), 0.4, 0.8, 4.0, 1.0)

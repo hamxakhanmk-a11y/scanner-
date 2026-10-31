@@ -95,6 +95,13 @@
   </section>
   {% endif %}
 
+  {% if result.text and result.text.pictures_coarse %}
+  <section class="card">
+    <h2>Pictures checked less closely</h2>
+    <p>Photos, logos and gradients placed in the design never print exactly like their file, so only larger differences count inside them. Small faults there can be missed: check them by eye.</p>
+  </section>
+  {% endif %}
+
   {% if result.text and result.text.flags %}
   <section class="card">
     <h2>Text errors</h2>
