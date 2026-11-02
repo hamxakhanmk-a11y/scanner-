@@ -39,7 +39,7 @@ h2 { font-size: 1.1rem; }
 .topbar .muted { color: #e3c6cc; }
 .brand { color: #fff; font-weight: 650; font-size: 1.05rem; display: flex; align-items: center; gap: .55rem; }
 .brand:hover { text-decoration: none; }
-.brand-mark { width: 18px; height: 18px; border-radius: 4px; background: conic-gradient(#00a3e0 0 25%, #e6007e 0 50%, #ffe600 0 75%, #222 0); }
+.brand-mark { width: 26px; height: 26px; }
 
 .page { max-width: 1280px; margin: 0 auto; padding: 1.5rem; }
 .layout { display: grid; grid-template-columns: 380px 1fr; gap: 1.25rem; align-items: start; }

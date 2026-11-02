@@ -69,18 +69,6 @@ Write-Host "  inspection self-test OK (planted defects found)"
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 
 Step "Desktop shortcut"
-$desktop = [Environment]::GetFolderPath("Desktop")
-$ws = New-Object -ComObject WScript.Shell
-$lnk = $ws.CreateShortcut((Join-Path $desktop "Print Inspection (Text Check).lnk"))
-$lnk.TargetPath = Join-Path $root "start_app.bat"
-$lnk.WorkingDirectory = $root
-$lnk.Description = "Start Print Inspection with the text check (opens in your browser)"
-$lnk.Save()
-$lnk = $ws.CreateShortcut((Join-Path $desktop "Update Print Inspection.lnk"))
-$lnk.TargetPath = Join-Path $root "update_app.bat"
-$lnk.WorkingDirectory = $root
-$lnk.Description = "Download the latest version of Print Inspection from GitHub"
-$lnk.Save()
-Write-Host "  'Print Inspection (Text Check)' and 'Update Print Inspection' shortcuts created on the desktop"
+& (Join-Path $PSScriptRoot "shortcuts.ps1")
 
 Write-Host "`nSetup complete. Next: run windows\setup_scanner_share.ps1 as Administrator (see INSTALL_WINDOWS.md)." -ForegroundColor Green

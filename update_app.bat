@@ -19,6 +19,8 @@ echo.
 uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 if errorlevel 1 goto packages_failed
 
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\shortcuts.ps1
+
 echo.
 echo   Update finished. If the app is open, close its window and start it again.
 goto done
