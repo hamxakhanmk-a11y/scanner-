@@ -37,6 +37,13 @@
 </section>
 
 {% elif result %}
+  {% if result.sheet and result.sheet.layout_mismatch %}
+  <section class="card error">
+    <h2>The design doesn't match the sheet's layout</h2>
+    <p>{{ (result.sheet.layout_mismatch * 100) | round | int }}% of the design was not found where the design file has it, so most flags below are not real errors. This happens when the design is an approval drawing whose panels are in a different order or spacing from the printed carton.</p>
+    <p>Upload the one-up exported from the file the plates were made from, then run again.</p>
+  </section>
+  {% endif %}
   {% if job.status == "pass" %}
   <section class="card verdict pass">
     <h2>No differences found</h2>

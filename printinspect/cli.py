@@ -439,6 +439,13 @@ def _sheet_text(ref: np.ndarray, pending: list, words: list, n_live: int, ignore
     text["flags"] += [f.to_dict() | {"message": f.message + " (on every up)", "up": 0, "label": f"All ups · T{f.id}",
                                      "crop": f"crops/all_text_{f.id}.jpg"} for f in tr.flags]
     sheet_info["design_vs_print_flags"] = len(tr.flags)
+    # Much of the design not found at all: the file is laid out differently from the print (an
+    # approval drawing with the panels in another order or spacing), so the flags mean little.
+    missing = sum(f.kind == "word mismatch" for f in tr.flags)
+    if words and missing >= 0.25 * len(words):
+        sheet_info["layout_mismatch"] = round(missing / len(words), 2)
+        log.warning("%d of %d design blocks not found on the print: the design layout probably differs from the sheet",
+                    missing, len(words))
 
 
 def _inspect_sheet(ref: np.ndarray, sheet: np.ndarray, ignore: np.ndarray | None, args: argparse.Namespace,
