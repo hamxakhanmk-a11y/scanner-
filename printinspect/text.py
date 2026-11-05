@@ -71,6 +71,9 @@ class TextFlag:
     corr: float
     x_mm: float = 0.0
     y_mm: float = 0.0
+    block: int = -1    # index of the word/block whose check raised it
+    dx: int = 0        # how far from the design position that block was printed (for the crop)
+    dy: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -353,6 +356,8 @@ def check_text(ref_rgb: np.ndarray, scan_rgb: np.ndarray | None, valid: np.ndarr
                     continue
                 found.append(_char_flag(kind, wd, s, x0, y0, bx, by, bw, bh, mass / (k * k), corr))
         merged = _merge(found, wd, s, gap=10 ** 6)  # one flag per word, naming every affected character
+        for f in merged:
+            f.block = wi
         flags.extend(merged)
         owner.extend([wi] * len(merged))
 
@@ -474,6 +479,20 @@ class SheetCheck:
     moved: list[dict]                  # blocks printed away from their design position
     up_flags: dict[int, list[TextFlag]]  # index into the ups list -> where that up differs from the others
     found_at: dict[int, list[tuple[int, int, int, int, int, int]]] = field(default_factory=dict)  # up -> design box, offset
+    block_at: dict[int, dict[int, tuple[int, int, int, int, int, int]]] = field(default_factory=dict)  # up -> block -> same
+
+
+def _peaks(res: np.ndarray, near: float, sup: int, most: int = 3) -> list[tuple[float, tuple[int, int]]]:
+    """The best match and any others nearly as good (at least `sup` px away from each other)."""
+    res = res.copy()
+    out: list[tuple[float, tuple[int, int]]] = []
+    while len(out) < most:
+        _, corr, _, loc = cv2.minMaxLoc(res)
+        if out and corr < out[0][0] - near:
+            break
+        out.append((float(corr), loc))
+        res[max(0, loc[1] - sup):loc[1] + sup + 1, max(0, loc[0] - sup):loc[0] + sup + 1] = -1.0
+    return out
 
 
 def _follow_neighbours(ref_rgb: np.ndarray, warped: list[np.ndarray], words: list[Word], s: float, search: int,
@@ -482,12 +501,14 @@ def _follow_neighbours(ref_rgb: np.ndarray, warped: list[np.ndarray], words: lis
 
     A design file can be laid out differently from the plates (an approval drawing: panels in
     another order, a blank line added), so whole sections sit millimetres away. Big blocks are
-    distinctive enough to be searched for widely; a small one could match the wrong mark, so it
-    goes where the big blocks around it went. Returns word index -> up index -> offset."""
+    distinctive enough to be searched for widely. A small one could match the wrong mark, and a
+    line can match a similar line nearby ("joint disorders such" / "joint disorders."), so those
+    go where the unambiguous big blocks around them went. Returns word index -> up index -> offset."""
     H, W = ref_rgb.shape[:2]
     k = s / (300 / 72)
+    sup = max(3, round(6 * k))
     found: list[tuple[float, float, np.ndarray]] = []  # centre, offset per up (nan = not found well)
-    weak = []
+    follow = []  # (word, centre, candidate offsets per up or None for a small block)
     out: dict[int, dict[int, tuple[int, int]]] = {}
     for wi, wd in enumerate(words):
         x0, y0 = int(np.floor(wd.bbox[0] * s)) - margin, int(np.floor(wd.bbox[1] * s)) - margin
@@ -499,32 +520,42 @@ def _follow_neighbours(ref_rgb: np.ndarray, warped: list[np.ndarray], words: lis
         c = _best_channel(ref_rgb[y0:y1, x0:x1], None if photos is None else photos[y0:y1, x0:x1] > 0, k)
         if ref[..., c].std() < 1.0:
             continue
-        offs, own, corrs = np.full((len(warped), 2), np.nan), {}, []
-        big_enough = (x1 - x0) * (y1 - y0) >= 2500 * k * k
-        for ui, w_img in enumerate(warped):
-            r = reach if big_enough else search
-            big = w_img[y0 - r:y1 + r, x0 - r:x1 + r, c].astype(np.float32)
-            _, corr, _, loc = cv2.minMaxLoc(cv2.matchTemplate(big, ref[..., c], cv2.TM_CCOEFF_NORMED))
-            corrs.append(corr)
-            if corr >= 0.6:
-                own[ui] = (loc[0] - r, loc[1] - r)
-            if corr >= 0.8:
-                offs[ui] = (loc[0] - r, loc[1] - r)
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        if big_enough and np.median(corrs) >= 0.6:
+        if (x1 - x0) * (y1 - y0) < 2500 * k * k:
+            follow.append((wi, cx, cy, None))
+            continue
+        offs, own, corrs, cands, unsure = np.full((len(warped), 2), np.nan), {}, [], {}, False
+        for ui, w_img in enumerate(warped):
+            big = w_img[y0 - reach:y1 + reach, x0 - reach:x1 + reach, c].astype(np.float32)
+            pk = _peaks(cv2.matchTemplate(big, ref[..., c], cv2.TM_CCOEFF_NORMED), 0.08, sup)
+            corrs.append(pk[0][0])
+            cands[ui] = [(lx - reach, ly - reach) for corr, (lx, ly) in pk if corr >= 0.6]
+            unsure |= len(cands[ui]) > 1
+            if pk[0][0] >= 0.6:
+                own[ui] = cands[ui][0]
+            if pk[0][0] >= 0.8:
+                offs[ui] = cands[ui][0]
+        if np.median(corrs) < 0.6:
+            follow.append((wi, cx, cy, None))
+        elif unsure:
+            follow.append((wi, cx, cy, cands))
+        else:
             found.append((cx, cy, offs))
             if reach > search:
                 out[wi] = own
-        else:
-            weak.append((wi, cx, cy))
-    for wi, cx, cy in weak:
+    for wi, cx, cy, cands in follow:
         near = [f for f in sorted(found, key=lambda f: np.hypot(f[0] - cx, f[1] - cy))[:5]
                 if np.hypot(f[0] - cx, f[1] - cy) <= 200 * k]
         hints = {}
         for ui in range(len(warped)):
             o = np.array([f[2][ui] for f in near if np.isfinite(f[2][ui]).all()]).reshape(-1, 2)
-            if len(o) >= 2:
-                hints[ui] = (round(float(np.median(o[:, 0]))), round(float(np.median(o[:, 1]))))
+            around = (float(np.median(o[:, 0])), float(np.median(o[:, 1]))) if len(o) >= 2 else None
+            if cands is None:
+                if around is not None:
+                    hints[ui] = (round(around[0]), round(around[1]))
+            elif cands.get(ui):  # the candidate that fits the blocks around it (or the design position)
+                ax, ay = around or (0.0, 0.0)
+                hints[ui] = min(cands[ui], key=lambda q: np.hypot(q[0] - ax, q[1] - ay))
         out[wi] = hints
     return out
 
@@ -555,6 +586,7 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
     wide = max(2 * search, round(wide_px * k))  # px; how far a block may sit from the design
     base_search, hints = search, _follow_neighbours(ref_rgb, warped, words, s, search, wide, margin, photos)
     found_at: dict[int, list[tuple[int, int, int, int, int, int]]] = {}  # up -> design box + where it printed
+    block_at: dict[int, dict[int, tuple[int, int, int, int, int, int]]] = {}  # the same, by block
     hint_px = max(2, round(6 * k))
     for wi, wd in enumerate(words):
         x0, y0 = int(np.floor(wd.bbox[0] * s)) - margin, int(np.floor(wd.bbox[1] * s)) - margin
@@ -613,6 +645,7 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
         for j, ui in enumerate(members):
             dx, dy = round(offs[j][0]), round(offs[j][1])
             found_at.setdefault(ui, []).append((x0, y0, x1, y1, dx, dy))
+            block_at.setdefault(ui, {})[wi] = (x0, y0, x1, y1, dx, dy)
         # Too few copies to tell which one is odd, or a block the print doesn't have at all (the
         # design check reports that): comparing empty paper between ups would only find noise.
         # (0.25: a block whose pieces moved apart still scores 0.3-0.5 and must stay checked.)
@@ -645,6 +678,7 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
                                            mass_px, sig, area, k):
                         continue
                     f = _char_flag(kind, wd, s, x0, y0, bx, by, bw, bh, float(local[lab == i].max()) / (k * k), 1.0)
+                    f.block, f.dx, f.dy = wi, round(offs[j][0]), round(offs[j][1])
                     up_flags.setdefault(ui, []).append(f)
     _drop_repeated(up_flags, len(warped), round(10 * k))
     px_mm = 25.4 / dpi
@@ -654,7 +688,7 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
         for i, f in enumerate(fl, 1):
             f.id, f.x_mm, f.y_mm = i, round(f.x * px_mm, 2), round(f.y * px_mm, 2)
         up_flags[ui] = fl
-    return SheetCheck(combined, _moved(placed, words, s, dpi, params.moved_mm), up_flags, found_at)
+    return SheetCheck(combined, _moved(placed, words, s, dpi, params.moved_mm), up_flags, found_at, block_at)
 
 
 def extra_print(ref_rgb: np.ndarray, warped: np.ndarray, mask: np.ndarray, ignore: np.ndarray | None, dpi: int,

@@ -443,8 +443,7 @@ def _sheet_text(ref: np.ndarray, pending: list, words: list, n_live: int, ignore
     for ui, (up, entry, warped, _) in enumerate(pending):
         flags = sc.up_flags.get(ui, [])
         if args.save_crops:
-            save_region_crops(out_dir / "crops", ref, warped, flags, prefix=f"up{up.index}_text",
-                              printed_at=sc.found_at.get(ui))
+            save_region_crops(out_dir / "crops", ref, warped, flags, prefix=f"up{up.index}_text")
         text["flags"] += [f.to_dict() | {"message": f.message + " (differs from the other ups)", "up": up.index,
                                          "label": f"Up {up.index} · T{f.id}",
                                          "crop": f"crops/up{up.index}_text_{f.id}.jpg"} for f in flags]
@@ -461,7 +460,8 @@ def _sheet_text(ref: np.ndarray, pending: list, words: list, n_live: int, ignore
     text["unchecked"] += tr.unchecked
     if args.save_crops:  # show a real up, not the combined print
         save_region_crops(out_dir / "crops", ref, pending[len(pending) // 2][2], tr.flags, prefix="all_text",
-                          printed_at=sc.found_at.get(len(pending) // 2))
+                          printed_at={b: (dx, dy) for b, (_, _, _, _, dx, dy) in
+                                      sc.block_at.get(len(pending) // 2, {}).items()})
     text["flags"] += [f.to_dict() | {"message": f.message + " (on every up)", "up": 0, "label": f"All ups · T{f.id}",
                                      "crop": f"crops/all_text_{f.id}.jpg"} for f in tr.flags]
     sheet_info["design_vs_print_flags"] = len(tr.flags)

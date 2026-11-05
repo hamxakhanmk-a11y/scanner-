@@ -60,11 +60,11 @@ def save_preview(path: Path, rgb: np.ndarray, max_side: int = 2400, quality: int
 
 def save_region_crops(out_dir: Path, ref_rgb: np.ndarray, scan_rgb: np.ndarray, regions: list,
                       max_regions: int = 100, size: int = 360, prefix: str = "region",
-                      printed_at: list[tuple[int, int, int, int, int, int]] | None = None) -> None:
+                      printed_at: dict[int, tuple[int, int]] | None = None) -> None:
     """For each region write crops/<prefix>_<id>.jpg: reference | aligned scan, region boxed.
 
-    printed_at: design boxes and how far their content was printed from them; the scan side of a
-    region inside one is cut where that content actually is."""
+    The scan side of a text flag is cut where its block was printed: the flag's own dx/dy, or
+    printed_at (block index -> offset on this up) for flags checked against the combined print."""
     out_dir.mkdir(parents=True, exist_ok=True)
     h, w = ref_rgb.shape[:2]
     for r in regions[:max_regions]:
@@ -72,11 +72,9 @@ def save_region_crops(out_dir: Path, ref_rgb: np.ndarray, scan_rgb: np.ndarray, 
         cx, cy = r.x + r.w // 2, r.y + r.h // 2
         x0, y0 = max(0, cx - half), max(0, cy - half)
         x1, y1 = min(w, cx + half), min(h, cy + half)
-        dx = dy = 0
-        for bx0, by0, bx1, by1, ox, oy in printed_at or []:
-            if bx0 <= cx <= bx1 and by0 <= cy <= by1:
-                dx, dy = ox, oy
-                break
+        dx, dy = getattr(r, "dx", 0), getattr(r, "dy", 0)  # text flags know where their block was printed
+        if getattr(r, "block", -1) >= 0 and printed_at is not None:
+            dx, dy = printed_at.get(r.block, (dx, dy))
         panels = []
         for img, (sx, sy) in ((ref_rgb, (0, 0)), (scan_rgb, (dx, dy))):
             c = np.full((y1 - y0, x1 - x0, 3), 255, np.uint8)
