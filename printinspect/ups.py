@@ -135,9 +135,10 @@ def _iou(a: tuple, b: tuple) -> float:
     return inter / float(aw * ah + bw * bh - inter)
 
 
-def crop_up(sheet: np.ndarray, up: Up, margin_frac: float = 0.04) -> np.ndarray:
-    """The up's area plus a margin (alignment refines it), turned upright."""
-    m = max(40, round(margin_frac * max(up.w, up.h)))
+def crop_up(sheet: np.ndarray, up: Up, margin_frac: float = 0.04, min_margin: int = 40) -> np.ndarray:
+    """The up's area plus a margin (alignment refines it, and printed content can sit outside the
+    design's outline), turned upright."""
+    m = max(min_margin, round(margin_frac * max(up.w, up.h)))
     H, W = sheet.shape[:2]
     x0, y0 = max(0, up.x - m), max(0, up.y - m)
     x1, y1 = min(W, up.x + up.w + m), min(H, up.y + up.h + m)

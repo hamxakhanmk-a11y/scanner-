@@ -115,6 +115,12 @@ Tuned on a real job: 15 ups at 300 DPI, Contex SD One MF, design exported with t
 - A difference is dropped if it vanishes when its small surroundings are lined up again: no shift
   can make missing or extra ink go away.
 - Each block is compared in the colour channel where its content shows, outside any pictures.
+- A design file laid out unlike the plates (an approval drawing with a blank line added, or a
+  section placed differently) is followed: big blocks are searched for up to 12 mm away, small ones
+  go where the big blocks around them went. Such blocks are listed as moved and still compared.
+  Panels printed in a different order (Artinil-K) can sit further away than that and are not
+  followed: the job page then says the design doesn't match the sheet's layout.
+- The scan's own DPI (stored in the TIFF) is used when the form says otherwise.
 - Pictures placed in the PDF (photos, logos, gradients) only count larger differences, because they
   never print exactly like their file. The job page says so when a design has them.
 
@@ -126,7 +132,7 @@ Result on that job at 300 DPI, default settings:
 | On all ups: erased character / erased small dot | 13/13, 9/10 (the miss is inside a logo) |
 | On one up: erased character / erased small dot | 5/6 (the miss is a gradient line), 4/4 |
 | On one up: ink spot 0.3 mm / 0.2 mm | 7/7, 5/7 |
-| On one up: void 0.2 mm inside a stroke | 3/7 |
+| On one up: void 0.2 mm inside a stroke | 2/7 |
 | In pictures: patches of 10-40 px on all ups; 6-12 px of ink on one up | 4/4; 2/2 on diamonds |
 | In a logo, on one up: 4 px and 8 px of ink | 0/2 |
 

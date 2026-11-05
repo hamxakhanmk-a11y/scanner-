@@ -473,43 +473,53 @@ class SheetCheck:
     combined: dict[int, np.ndarray]    # word index -> the sheet's combined print of it, padded by the search range
     moved: list[dict]                  # blocks printed away from their design position
     up_flags: dict[int, list[TextFlag]]  # index into the ups list -> where that up differs from the others
+    found_at: dict[int, list[tuple[int, int, int, int, int, int]]] = field(default_factory=dict)  # up -> design box, offset
 
 
 def _follow_neighbours(ref_rgb: np.ndarray, warped: list[np.ndarray], words: list[Word], s: float, search: int,
-                       margin: int, photos: np.ndarray | None) -> dict[int, dict[int, tuple[int, int]]]:
-    """Where to look for a block too small to find on its own: where the big blocks around it went.
+                       wide: int, margin: int, photos: np.ndarray | None) -> dict[int, dict[int, tuple[int, int]]]:
+    """Where each block was printed, when that may be further from the design than the normal search.
 
-    A tiny mark can't be told from the print's other marks, and a whole section can sit further
-    from the design than the search reaches. Returns word index -> up index -> expected offset."""
+    A design file can be laid out differently from the plates (an approval drawing: panels in
+    another order, a blank line added), so whole sections sit millimetres away. Big blocks are
+    distinctive enough to be searched for widely; a small one could match the wrong mark, so it
+    goes where the big blocks around it went. Returns word index -> up index -> offset."""
     H, W = ref_rgb.shape[:2]
-    found: list[tuple[float, float, float, np.ndarray]] = []  # centre, size, offset per up (nan = not found well)
+    k = s / (300 / 72)
+    found: list[tuple[float, float, np.ndarray]] = []  # centre, offset per up (nan = not found well)
     weak = []
+    out: dict[int, dict[int, tuple[int, int]]] = {}
     for wi, wd in enumerate(words):
         x0, y0 = int(np.floor(wd.bbox[0] * s)) - margin, int(np.floor(wd.bbox[1] * s)) - margin
         x1, y1 = int(np.ceil(wd.bbox[2] * s)) + margin, int(np.ceil(wd.bbox[3] * s)) + margin
-        if x0 - search < 0 or y0 - search < 0 or x1 + search > W or y1 + search > H:
+        reach = wide if x0 - wide >= 0 and y0 - wide >= 0 and x1 + wide <= W and y1 + wide <= H else search
+        if x0 - reach < 0 or y0 - reach < 0 or x1 + reach > W or y1 + reach > H:
             continue
         ref = ref_rgb[y0:y1, x0:x1].astype(np.float32)
-        c = _best_channel(ref_rgb[y0:y1, x0:x1], None if photos is None else photos[y0:y1, x0:x1] > 0, s / (300 / 72))
+        c = _best_channel(ref_rgb[y0:y1, x0:x1], None if photos is None else photos[y0:y1, x0:x1] > 0, k)
         if ref[..., c].std() < 1.0:
             continue
-        offs, corrs = np.full((len(warped), 2), np.nan), []
+        offs, own, corrs = np.full((len(warped), 2), np.nan), {}, []
+        big_enough = (x1 - x0) * (y1 - y0) >= 2500 * k * k
         for ui, w_img in enumerate(warped):
-            big = w_img[y0 - search:y1 + search, x0 - search:x1 + search, c].astype(np.float32)
+            r = reach if big_enough else search
+            big = w_img[y0 - r:y1 + r, x0 - r:x1 + r, c].astype(np.float32)
             _, corr, _, loc = cv2.minMaxLoc(cv2.matchTemplate(big, ref[..., c], cv2.TM_CCOEFF_NORMED))
             corrs.append(corr)
+            if corr >= 0.6:
+                own[ui] = (loc[0] - r, loc[1] - r)
             if corr >= 0.8:
-                offs[ui] = (loc[0] - search, loc[1] - search)
+                offs[ui] = (loc[0] - r, loc[1] - r)
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        if np.median(corrs) < 0.6:
-            weak.append((wi, cx, cy))
-        elif (x1 - x0) * (y1 - y0) >= 2500 * (s / (300 / 72)) ** 2:
+        if big_enough and np.median(corrs) >= 0.6:
             found.append((cx, cy, offs))
-    out: dict[int, dict[int, tuple[int, int]]] = {}
+            if reach > search:
+                out[wi] = own
+        else:
+            weak.append((wi, cx, cy))
     for wi, cx, cy in weak:
-        reach = 200 * s / (300 / 72)
         near = [f for f in sorted(found, key=lambda f: np.hypot(f[0] - cx, f[1] - cy))[:5]
-                if np.hypot(f[0] - cx, f[1] - cy) <= reach]
+                if np.hypot(f[0] - cx, f[1] - cy) <= 200 * k]
         hints = {}
         for ui in range(len(warped)):
             o = np.array([f[2][ui] for f in near if np.isfinite(f[2][ui]).all()]).reshape(-1, 2)
@@ -521,7 +531,7 @@ def _follow_neighbours(ref_rgb: np.ndarray, warped: list[np.ndarray], words: lis
 
 def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.ndarray], words: list[Word], dpi: int,
                 params: TextParams, ignore: np.ndarray | None = None, up_mass: float = 1.0,
-                up_excess: float = 0.25, photos: np.ndarray | None = None) -> SheetCheck:
+                up_excess: float = 0.25, photos: np.ndarray | None = None, wide_px: float = 0) -> SheetCheck:
     """Use the sheet's repetition: compare the ups with each other and build their combined print.
 
     Each block is found on every up and lined up. The pixel-wise median is the sheet's combined
@@ -542,7 +552,9 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
     combined: dict[int, np.ndarray] = {}
     placed: list[tuple[int, float, float]] = []
     up_flags: dict[int, list[TextFlag]] = {}
-    base_search, hints = search, _follow_neighbours(ref_rgb, warped, words, s, search, margin, photos)
+    wide = max(2 * search, round(wide_px * k))  # px; how far a block may sit from the design
+    base_search, hints = search, _follow_neighbours(ref_rgb, warped, words, s, search, wide, margin, photos)
+    found_at: dict[int, list[tuple[int, int, int, int, int, int]]] = {}  # up -> design box + where it printed
     hint_px = max(2, round(6 * k))
     for wi, wd in enumerate(words):
         x0, y0 = int(np.floor(wd.bbox[0] * s)) - margin, int(np.floor(wd.bbox[1] * s)) - margin
@@ -551,9 +563,8 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
             continue
         hint = hints.get(wi, {})
         search = base_search
-        if hint and x0 - 2 * base_search >= 0 and y0 - 2 * base_search >= 0 and \
-                x1 + 2 * base_search <= W and y1 + 2 * base_search <= H:
-            search = 2 * base_search  # may lie beyond the normal reach, with the blocks around it
+        if hint and x0 - wide >= 0 and y0 - wide >= 0 and x1 + wide <= W and y1 + wide <= H:
+            search = wide  # may lie beyond the normal reach: look where it (or the blocks around it) went
         ref = ref_rgb[y0:y1, x0:x1].astype(np.float32)
         soft_win = None if photos is None else photos[y0:y1, x0:x1] > 0
         c = _best_channel(ref_rgb[y0:y1, x0:x1], soft_win, k)
@@ -566,10 +577,11 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
                 continue
             big = w_img[y0 - search:y1 + search, x0 - search:x1 + search]
             res = cv2.matchTemplate(big[..., c].astype(np.float32), R, cv2.TM_CCOEFF_NORMED)
-            if ui in hint and search > base_search:
+            if search > base_search:  # near the hint, or the normal reach for an up without one
                 keep = np.zeros(res.shape, bool)
-                hx, hy = hint[ui][0] + search, hint[ui][1] + search
-                keep[max(0, hy - hint_px):hy + hint_px + 1, max(0, hx - hint_px):hx + hint_px + 1] = True
+                hx, hy = (hint[ui] if ui in hint else (0, 0))
+                r = hint_px if ui in hint else base_search
+                keep[max(0, hy + search - r):hy + search + r + 1, max(0, hx + search - r):hx + search + r + 1] = True
                 res = np.where(keep, res, -1.0).astype(np.float32)
             _, corr, _, loc = cv2.minMaxLoc(res)
             ox, oy = _subpixel(res, *loc)
@@ -584,7 +596,7 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
         med = np.median(np.stack(stack), axis=0).astype(np.uint8)
         # Second pass: line every up up with the median itself, which is much closer than the design.
         Rm = med[..., c].astype(np.float32)
-        wide = []
+        padded = []
         for j, ui in enumerate(members):
             big = warped[ui][y0 - search:y1 + search, x0 - search:x1 + search]
             M = _refine_affine(Rm, big[..., c].astype(np.float32),
@@ -593,11 +605,14 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
                                       borderMode=cv2.BORDER_REPLICATE)
             Mw = M.copy()
             Mw[:, 2] -= M[:, :2] @ np.float32([near, near])
-            wide.append(cv2.warpAffine(big, Mw, (x1 - x0 + 2 * near, y1 - y0 + 2 * near),
+            padded.append(cv2.warpAffine(big, Mw, (x1 - x0 + 2 * near, y1 - y0 + 2 * near),
                                        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE))
         med = np.median(np.stack(stack), axis=0).astype(np.uint8)
-        combined[wi] = np.median(np.stack(wide), axis=0).astype(np.uint8)
+        combined[wi] = np.median(np.stack(padded), axis=0).astype(np.uint8)
         placed.append((wi, float(np.median([o[0] for o in offs])), float(np.median([o[1] for o in offs]))))
+        for j, ui in enumerate(members):
+            dx, dy = round(offs[j][0]), round(offs[j][1])
+            found_at.setdefault(ui, []).append((x0, y0, x1, y1, dx, dy))
         # Too few copies to tell which one is odd, or a block the print doesn't have at all (the
         # design check reports that): comparing empty paper between ups would only find noise.
         # (0.25: a block whose pieces moved apart still scores 0.3-0.5 and must stay checked.)
@@ -639,11 +654,11 @@ def check_sheet(ref_rgb: np.ndarray, warped: list[np.ndarray], valid: list[np.nd
         for i, f in enumerate(fl, 1):
             f.id, f.x_mm, f.y_mm = i, round(f.x * px_mm, 2), round(f.y * px_mm, 2)
         up_flags[ui] = fl
-    return SheetCheck(combined, _moved(placed, words, s, dpi, params.moved_mm), up_flags)
+    return SheetCheck(combined, _moved(placed, words, s, dpi, params.moved_mm), up_flags, found_at)
 
 
 def extra_print(ref_rgb: np.ndarray, warped: np.ndarray, mask: np.ndarray, ignore: np.ndarray | None, dpi: int,
-                search_px: float) -> list[TextFlag]:
+                search_px: float, design_content: list[tuple[int, int, int, int, int, int]] | None = None) -> list[TextFlag]:
     """Printing where the design has nothing (a code, a stray word): the blocks come from the
     design, so they can't see this. Small dark text on a flat colour is also too faint for the
     blurred whole-image diff, so look for local contrast directly."""
@@ -660,6 +675,8 @@ def extra_print(ref_rgb: np.ndarray, warped: np.ndarray, mask: np.ndarray, ignor
     zone[near_design > 0] = 0
     if ignore is not None:
         zone[cv2.dilate(ignore, np.ones((max(3, round(9 * k)) | 1,) * 2, np.uint8)) > 0] = 0
+    for x0, y0, x1, y1, dx, dy in design_content or []:  # design blocks found away from their design position
+        zone[max(0, y0 + dy):max(0, y1 + dy), max(0, x0 + dx):max(0, x1 + dx)] = 0
     ink = (contrast(warped) > 35).astype(np.uint8)
     ink[zone == 0] = 0
     grouped = cv2.dilate(ink, np.ones((max(1, round(9 * k)), max(1, round(15 * k))), np.uint8))

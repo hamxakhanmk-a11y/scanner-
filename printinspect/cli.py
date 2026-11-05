@@ -42,6 +42,7 @@ PHOTO_DEFAULTS = {"tolerance": 10, "blur": 3.0, "min_area": 150, "group": 20}
 # point on all ups was caught, with fewer false alarms than 0.4 (below that real scans are noise).
 SHEET_TEXT_MASS = 1.0
 BLOCK_SEARCH_PX = 36  # how far (px at 300 DPI, ~3 mm) a text block is searched for around its design position
+WIDE_SEARCH_PX = 142  # ~12 mm: how far a section may sit when the design file is laid out unlike the plates
 SCANNER_DEFAULTS = {"tolerance": 2, "threshold": 30.0}
 DIGITAL_DEFAULTS = {"tolerance": 1, "blur": 0.7, "threshold": 4.0}
 _FLAGS = {"threshold": "--threshold", "tolerance": "--tolerance", "blur": "--blur", "min_area": "--min-area", "group": "--group"}
@@ -397,7 +398,9 @@ def _common_regions(regions: list[dict], ups: list[dict], dpi: int) -> list[dict
 def _sheet_extra_print(ref: np.ndarray, pending: list, ignore: np.ndarray | None, carton: np.ndarray,
                        args: argparse.Namespace, out_dir: Path, text: dict) -> None:
     """Printing the design doesn't have. Found on most ups = reported once, as "every up"."""
-    found = [extra_print(ref, p[2], carton, ignore, args.dpi, BLOCK_SEARCH_PX) for p in pending]
+    found_at = text.pop("_found_at", {})
+    found = [extra_print(ref, p[2], carton, ignore, args.dpi, BLOCK_SEARCH_PX, found_at.get(ui))
+             for ui, p in enumerate(pending)]
     near = round(30 * args.dpi / 300)
     def same(a, b) -> bool:
         return abs(a.x + a.w / 2 - b.x - b.w / 2) <= near and abs(a.y + a.h / 2 - b.y - b.h / 2) <= near
@@ -431,7 +434,8 @@ def _sheet_text(ref: np.ndarray, pending: list, words: list, n_live: int, ignore
                     search_px=BLOCK_SEARCH_PX)
     photos = photo_mask(args.reference, ref.shape[:2], args.dpi, args.page)
     sc = check_sheet(ref, [p[2] for p in pending], [p[3] for p in pending], words, args.dpi, tp, ignore,
-                     up_mass=args.up_mass, photos=photos)
+                     up_mass=args.up_mass, photos=photos, wide_px=WIDE_SEARCH_PX)
+    text["_found_at"] = sc.found_at
     text["words"], text["live_words"] = len(words), n_live
     text["moved"] = sc.moved
     text["pictures_coarse"] = photos is not None
@@ -439,7 +443,8 @@ def _sheet_text(ref: np.ndarray, pending: list, words: list, n_live: int, ignore
     for ui, (up, entry, warped, _) in enumerate(pending):
         flags = sc.up_flags.get(ui, [])
         if args.save_crops:
-            save_region_crops(out_dir / "crops", ref, warped, flags, prefix=f"up{up.index}_text")
+            save_region_crops(out_dir / "crops", ref, warped, flags, prefix=f"up{up.index}_text",
+                              printed_at=sc.found_at.get(ui))
         text["flags"] += [f.to_dict() | {"message": f.message + " (differs from the other ups)", "up": up.index,
                                          "label": f"Up {up.index} · T{f.id}",
                                          "crop": f"crops/up{up.index}_text_{f.id}.jpg"} for f in flags]
@@ -455,7 +460,8 @@ def _sheet_text(ref: np.ndarray, pending: list, words: list, n_live: int, ignore
         with_render.close()
     text["unchecked"] += tr.unchecked
     if args.save_crops:  # show a real up, not the combined print
-        save_region_crops(out_dir / "crops", ref, pending[len(pending) // 2][2], tr.flags, prefix="all_text")
+        save_region_crops(out_dir / "crops", ref, pending[len(pending) // 2][2], tr.flags, prefix="all_text",
+                          printed_at=sc.found_at.get(len(pending) // 2))
     text["flags"] += [f.to_dict() | {"message": f.message + " (on every up)", "up": 0, "label": f"All ups · T{f.id}",
                                      "crop": f"crops/all_text_{f.id}.jpg"} for f in tr.flags]
     sheet_info["design_vs_print_flags"] = len(tr.flags)
@@ -486,7 +492,7 @@ def _inspect_sheet(ref: np.ndarray, sheet: np.ndarray, ignore: np.ndarray | None
         prefix, label = f"up{up.index}_", f"Up {up.index} · "
         entry = up.to_dict()
         try:
-            part = _inspect_one(ref, crop_up(sheet, up), ignore, args, params, out_dir, m, prefix, label, carton,
+            part = _inspect_one(ref, crop_up(sheet, up, min_margin=round(WIDE_SEARCH_PX * args.dpi / 300)), ignore, args, params, out_dir, m, prefix, label, carton,
                                 sheet_text=carton is not None and not args.no_text)
         except AlignmentError as e:  # this up can't be checked: the sheet fails, the others still run
             log.error("up %d: %s", up.index, e)
@@ -509,17 +515,27 @@ def _inspect_sheet(ref: np.ndarray, sheet: np.ndarray, ignore: np.ndarray | None
             text["unchecked"] += [f"up {up.index}: {w}" for w in tp["unchecked"]]
             if "warning" in tp:
                 text["warning"] = tp["warning"]
+    if pending and sheet_words:
+        with m.stage("sheet_text"):
+            _sheet_text(ref, pending, sheet_words, sheet_live, ignore, args, out_dir, text, sheet_info)
+            found_at = text.get("_found_at", {})
+            _sheet_extra_print(ref, pending, ignore, carton, args, out_dir, text)
+        # The whole-image diff skips only the area around each block's design position: design content
+        # printed further away (found there by the block check, which compares its content) is not new.
+        index_of = {p[0].index: ui for ui, p in enumerate(pending)}
+
+        def at_found_block(r: dict) -> bool:
+            cx, cy = r["x"] + r["w"] / 2, r["y"] + r["h"] / 2
+            boxes = found_at.get(index_of.get(r["up"], -1), [])
+            return any(x0 + dx <= cx <= x1 + dx and y0 + dy <= cy <= y1 + dy for x0, y0, x1, y1, dx, dy in boxes)
+        regions = [r for r in regions if not at_found_block(r)]
+    elif pending:
+        log.warning("nothing to check as text on this design")
     regions = _common_regions(regions, sheet_info["ups"], args.dpi)
     for u in sheet_info["ups"]:  # an up fails for its own faults; shared ones fail the sheet
         if u["status"] != "error":
             own = sum(r.get("up") == u["index"] for r in regions) + sum(f.get("up") == u["index"] for f in text["flags"])
             u.update(status="fail" if own else "pass", region_count=own)
-    if pending and sheet_words:
-        with m.stage("sheet_text"):
-            _sheet_text(ref, pending, sheet_words, sheet_live, ignore, args, out_dir, text, sheet_info)
-            _sheet_extra_print(ref, pending, ignore, carton, args, out_dir, text)
-    elif pending:
-        log.warning("nothing to check as text on this design")
     del pending
     text["flagged"] = len(text["flags"])
 
