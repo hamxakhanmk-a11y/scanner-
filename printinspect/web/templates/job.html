@@ -37,6 +37,12 @@
 </section>
 
 {% elif result %}
+  {% if result.dpi_from_file %}
+  <section class="card">
+    <h2>Scan resolution taken from the file</h2>
+    <p>{{ result.dpi_from_file.chosen }} DPI was chosen, but the scan file says it was scanned at {{ result.dpi_from_file.used }} DPI, so {{ result.dpi_from_file.used }} was used.</p>
+  </section>
+  {% endif %}
   {% if result.sheet and result.sheet.layout_mismatch %}
   <section class="card error">
     <h2>The design doesn't match the sheet's layout</h2>

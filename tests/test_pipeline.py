@@ -283,3 +283,13 @@ def test_shift_explains_edges_but_not_missing_ink():
     gone = want.copy()
     gone[30:34, 50:54] = 0
     assert not _explained_by_shift(want, gone, allow, -1, (50, 30, 4, 4), 0.4, 0.8, 4.0, 1.0)
+
+
+def test_scan_dpi_is_read_from_the_file(tmp_path):
+    from PIL import Image
+    from printinspect.cli import _file_dpi
+    p = tmp_path / "scan.tif"
+    Image.new("RGB", (20, 20), "white").save(p, dpi=(300, 300))
+    assert _file_dpi(p) == 300
+    Image.new("RGB", (20, 20), "white").save(tmp_path / "plain.png")
+    assert _file_dpi(tmp_path / "plain.png") is None

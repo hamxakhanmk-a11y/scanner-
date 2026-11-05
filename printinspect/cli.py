@@ -160,6 +160,12 @@ def run(args: argparse.Namespace, argv_override: list[str] | None = None) -> int
         "options": {"local_align": args.local_align, "substrate_mask": args.substrate_mask, "flatten": args.flatten},
     }
     try:
+        if not digital and not args.photo:  # a scanner writes its resolution into the file: trust it over the form
+            file_dpi = _file_dpi(args.scan)
+            if file_dpi and abs(file_dpi - args.dpi) > 0.02 * args.dpi:
+                log.warning("the scan file says %d DPI, not %d: using %d", file_dpi, args.dpi, file_dpi)
+                result["dpi_from_file"] = {"chosen": args.dpi, "used": file_dpi}
+                args.dpi = result["dpi"] = file_dpi
         with m.stage("load_ref"):
             ref = load_any(args.reference, args.dpi, args.page)
         with m.stage("load_scan"):
@@ -219,6 +225,20 @@ def run(args: argparse.Namespace, argv_override: list[str] | None = None) -> int
                  result.get("status"), result["metrics"]["total_seconds"],
                  result["metrics"]["peak_rss_mb"], out_dir / "result.json")
     return code
+
+
+def _file_dpi(path: Path) -> int | None:
+    """The resolution stored in a TIFF/PNG/JPEG scan, if it is a believable scanner setting."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            d = im.info.get("dpi")
+    except Exception:  # noqa: BLE001 - not an image Pillow can read: keep the chosen DPI
+        return None
+    if not d:
+        return None
+    v = round(float(d[0]))
+    return v if 150 <= v <= 2400 and abs(float(d[0]) - float(d[1])) < 1 else None
 
 
 def main(argv: list[str] | None = None) -> int:
