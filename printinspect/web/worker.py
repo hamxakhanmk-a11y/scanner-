@@ -19,7 +19,7 @@ from .store import Store
 
 log = logging.getLogger(__name__)
 
-JOB_TIMEOUT_S = 30 * 60
+JOB_TIMEOUT_S = 20 * 60  # a full 600 DPI sheet takes about 3 min; far longer means something is wrong
 
 
 def build_command(store: Store, job_id: str) -> list[str]:
