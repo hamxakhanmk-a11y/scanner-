@@ -30,6 +30,7 @@ class AlignResult:
     coarse_inliers: int
     ecc_score: float | None
     local_max_px: float | None = None  # largest local correction applied
+    turned: int = 0             # quarter turns found relative to `guess`, degrees clockwise
 
 
 def _gray_small(rgb: np.ndarray, max_side: int) -> tuple[np.ndarray, float]:
@@ -87,8 +88,8 @@ def coarse_homography(ref: np.ndarray, scan: np.ndarray, max_side: int = 2000,
 
 def refine_ecc(ref: np.ndarray, scan: np.ndarray, H0: np.ndarray, max_side: int = 3000,
                iterations: int = 100, eps: float = 1e-6,
-               ref_mask: np.ndarray | None = None) -> tuple[np.ndarray, float | None]:
-    """Refine H0 with ECC. Returns (H, score); falls back to H0 if ECC fails."""
+               ref_mask: np.ndarray | None = None, rigid: bool = False) -> tuple[np.ndarray, float | None]:
+    """Refine H0 with ECC (rigid: shift and rotation only). Returns (H, score); falls back to H0 if ECC fails."""
     g_ref, s = _gray_small(ref, max_side)
     h, w = g_ref.shape
     # Warp the scan at ECC resolution using H0 expressed at this scale.
@@ -104,10 +105,11 @@ def refine_ecc(ref: np.ndarray, scan: np.ndarray, H0: np.ndarray, max_side: int 
     if ref_mask is not None:
         mask = cv2.bitwise_and(mask, cv2.resize(ref_mask, (w, h), interpolation=cv2.INTER_NEAREST))
 
-    warp = np.eye(3, dtype=np.float32)
+    warp = np.eye(3, dtype=np.float32)[:2 if rigid else 3]
     try:
         score, warp = cv2.findTransformECC(
-            g_ref.astype(np.float32), pre.astype(np.float32), warp, cv2.MOTION_HOMOGRAPHY,
+            g_ref.astype(np.float32), pre.astype(np.float32), warp,
+            cv2.MOTION_EUCLIDEAN if rigid else cv2.MOTION_HOMOGRAPHY,
             (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, iterations, eps),
             mask, 5,
         )
@@ -115,7 +117,7 @@ def refine_ecc(ref: np.ndarray, scan: np.ndarray, H0: np.ndarray, max_side: int 
         log.warning("ECC refinement failed, using coarse homography: %s", e)
         return H0, None
     # findTransformECC returns warp mapping ref -> pre; invert to pre -> ref.
-    W = np.linalg.inv(warp.astype(np.float64))
+    W = np.linalg.inv(np.vstack([warp, [0, 0, 1]]).astype(np.float64) if rigid else warp.astype(np.float64))
     H = np.linalg.inv(S) @ W @ H0_s @ S
     log.info("fine: ECC correlation %.4f", score)
     return H, float(score)
@@ -205,12 +207,57 @@ def refine_local(ref: np.ndarray, warped: np.ndarray, valid: np.ndarray,
     return out, valid, max_px, n_ok
 
 
+def _placement(H: np.ndarray, box: tuple[int, int, int, int]) -> tuple[np.ndarray, float, float]:
+    """Where H (scan -> design) finds the design's box on the scan: centre, scale, degrees clockwise."""
+    x0, y0, x1, y1 = box
+    pts = np.float64([[(x0 + x1) / 2, (y0 + y1) / 2], [x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+    q = cv2.perspectiveTransform(pts[None], np.linalg.inv(H))[0]
+    across = (q[2] + q[3] - q[1] - q[4]) / 2
+    return q[0], float(np.hypot(*across)) / max(1, x1 - x0), float(np.degrees(np.arctan2(across[1], across[0])))
+
+
+def _coarse_near(ref: np.ndarray, scan: np.ndarray, guess: np.ndarray, ref_mask: np.ndarray | None,
+                 affine: bool) -> tuple[np.ndarray, int]:
+    """Coarse alignment of an up whose place on the sheet is already known.
+
+    Features may turn the up around (they see its direction better than the sheet search does), but
+    not take it elsewhere: a neighbour in the crop, or a panel printed twice, can win the match. Then,
+    and on a carton with too few features, start from the known place in whichever direction fits."""
+    if ref_mask is not None:
+        ys, xs = np.nonzero(ref_mask)
+        box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+    else:
+        box = (0, 0, ref.shape[1], ref.shape[0])
+    c0, s0, _ = _placement(guess, box)
+    try:
+        H, n = coarse_homography(ref, scan, ref_mask=ref_mask, affine=affine)
+        c, s, _ = _placement(H, box)
+        if np.hypot(*(c - c0)) <= 0.15 * min(box[2] - box[0], box[3] - box[1]) and 0.8 < s / s0 < 1.25:
+            return H, n
+        log.warning("features place this up elsewhere (%.0f px off, scale %.2f): using its place on the sheet",
+                    np.hypot(*(c - c0)), s / s0)
+    except AlignmentError as e:
+        log.warning("%s: using the up's place on the sheet", e)
+    half_turn = np.float64([[-1, 0, box[0] + box[2]], [0, -1, box[1] + box[3]], [0, 0, 1]])
+    fits = [refine_ecc(ref, scan, H0, ref_mask=ref_mask, rigid=True) for H0 in (guess, half_turn @ guess)]
+    H, score = max(fits, key=lambda f: -1.0 if f[1] is None else f[1])
+    if score is None or score < 0.5:
+        raise AlignmentError("this up doesn't look like the design")
+    return H, 0
+
+
 def align(ref: np.ndarray, scan: np.ndarray, use_ecc: bool = True, use_local: bool = False,
-          ref_mask: np.ndarray | None = None, rigid: bool = False) -> AlignResult:
+          ref_mask: np.ndarray | None = None, rigid: bool = False, guess: np.ndarray | None = None) -> AlignResult:
     """rigid: affine only, no ECC or tile warp. For real prints whose elements can sit 1-2 mm
     from the design: a flexible fit bends towards those moved elements (up to 5% scale error
-    seen on a real sheet). Each text block is then found individually by the text check."""
-    H, n_inl = coarse_homography(ref, scan, ref_mask=ref_mask, affine=rigid)
+    seen on a real sheet). Each text block is then found individually by the text check.
+    guess: scan -> design transform already known roughly (an up located on its sheet)."""
+    turned = 0
+    if guess is None:
+        H, n_inl = coarse_homography(ref, scan, ref_mask=ref_mask, affine=rigid)
+    else:
+        H, n_inl = _coarse_near(ref, scan, guess, ref_mask, rigid)
+        turned = round(_placement(H, (0, 0, ref.shape[1], ref.shape[0]))[2] / 90) % 4 * 90
     score = None
     if rigid:
         use_ecc = use_local = False
@@ -224,4 +271,4 @@ def align(ref: np.ndarray, scan: np.ndarray, use_ecc: bool = True, use_local: bo
     local_max = None
     if use_local:
         warped, valid, local_max, _ = refine_local(ref, warped, valid, ref_mask)
-    return AlignResult(warped, valid, H, n_inl, score, local_max)
+    return AlignResult(warped, valid, H, n_inl, score, local_max, turned)

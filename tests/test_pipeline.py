@@ -195,6 +195,106 @@ def test_sheet_clean_passes_and_wrong_up_count_fails(samples: Path, sheet: Path,
 
 
 @pytest.fixture(scope="module")
+def turned_sheet(tmp_path_factory, samples: Path) -> Path:
+    """2 x 2 ups facing all four ways; the one turned 180 deg is printed from the defective artwork."""
+    import cv2
+    import numpy as np
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import make_sample
+    import pymupdf
+    from printinspect.imageio import imwrite, rasterize_pdf
+
+    out = tmp_path_factory.mktemp("turned")
+    make_sample.make_pdf(out / "bad.pdf", defects=True)
+    good, bad = rasterize_pdf(samples / "reference.pdf", 300), rasterize_pdf(out / "bad.pdf", 300)
+    side = max(good.shape[:2]) + 36
+    canvas = np.full((2 * side + 36, 2 * side + 36, 3), 255, np.uint8)
+    for i, code in enumerate((None, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_180, cv2.ROTATE_90_COUNTERCLOCKWISE)):
+        art = bad if i == 2 else good
+        art = art if code is None else cv2.rotate(art, code)
+        y, x = 36 + (i // 2) * side, 36 + (i % 2) * side
+        canvas[y:y + art.shape[0], x:x + art.shape[1]] = art
+    imwrite(out / "sheet.png", cv2.cvtColor(make_sample.simulate_scan(canvas, 4), cv2.COLOR_RGB2BGR))
+    imwrite(out / "design.png", cv2.cvtColor(good, cv2.COLOR_RGB2BGR))
+    doc = pymupdf.open()  # the same idea as an imposed PDF
+    page = doc.new_page(width=2 * 432 + 60, height=2 * 324 + 60)
+    for i, name in enumerate((samples / "reference.pdf", out / "bad.pdf", samples / "reference.pdf", samples / "reference.pdf")):
+        x, y = 20 + (i % 2) * 452, 20 + (i // 2) * 344
+        page.show_pdf_page(pymupdf.Rect(x, y, x + 432, y + 324), pymupdf.open(name), 0, rotate=180 * (i % 2))
+    doc.save(out / "imposed.pdf")
+    return out
+
+
+@pytest.mark.parametrize("dpi", ["300", "600"])  # 600: the wrong setting for this scan, which stores none
+def test_every_up_is_found_and_turned_without_being_told(samples: Path, turned_sheet: Path, tmp_path: Path, dpi: str) -> None:
+    code = main([str(samples / "reference.pdf"), str(turned_sheet / "sheet.png"), "-o", str(tmp_path), "--dpi", dpi])
+    res = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert code == 1 and res["layout"] == "sheet" and res["dpi"] == 300
+    assert [u["rotation"] for u in res["sheet"]["ups"]] == [0, 90, 180, 270]
+    assert [u["index"] for u in res["sheet"]["ups"] if u["status"] != "pass"] == [3]
+    assert {(f["up"], f["word"]) for f in res["text"]["flags"]} == {(3, "Cream"), (3, "120")}
+
+
+def test_image_design_on_a_sheet(turned_sheet: Path, tmp_path: Path) -> None:
+    assert main([str(turned_sheet / "design.png"), str(turned_sheet / "sheet.png"), "-o", str(tmp_path)]) == 1
+    res = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert [(u["rotation"], u["status"]) for u in res["sheet"]["ups"]] == [(0, "pass"), (90, "pass"), (180, "fail"), (270, "pass")]
+
+
+def test_imposed_pdf_against_one_up_pdf(samples: Path, turned_sheet: Path, tmp_path: Path) -> None:
+    assert main([str(samples / "reference.pdf"), str(turned_sheet / "imposed.pdf"), "-o", str(tmp_path)]) == 1
+    res = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert res["mode"] == "digital"
+    assert [(u["rotation"], u["status"]) for u in res["sheet"]["ups"]] == [(0, "pass"), (180, "fail"), (0, "pass"), (180, "pass")]
+
+
+def test_with_two_ups_the_fault_is_named_on_the_right_one(outlined: Path, tmp_path: Path) -> None:
+    from printinspect.imageio import imread, imwrite
+    img = imread(outlined / "sheet.png")
+    imwrite(tmp_path / "top.png", img[:img.shape[0] // 2 - 2])  # ups 1 and 2 of the 4; the hickey is on up 2
+    main([str(outlined / "design.pdf"), str(tmp_path / "top.png"), "-o", str(tmp_path / "o"), "--save-crops"])
+    res = json.loads((tmp_path / "o" / "result.json").read_text(encoding="utf-8"))
+    flags = res["text"]["flags"]
+    count = {up: sum(f["up"] == up for f in flags) for up in (0, 1, 2)}
+    assert count[0] == 0 and count[2] == count[1] + 1, flags  # both carry the unexpected code
+    assert all((tmp_path / "o" / f["crop"]).exists() for f in flags)
+
+
+def test_one_up_is_still_a_single_inspection(samples: Path, tmp_path: Path) -> None:
+    ref, scan = str(samples / "reference.pdf"), str(samples / "scan_clean.tif")
+    assert main([ref, scan, "-o", str(tmp_path / "a")]) == 0
+    res = json.loads((tmp_path / "a" / "result.json").read_text(encoding="utf-8"))
+    assert res["layout"] == "single" and "sheet" not in res
+    assert main([ref, scan, "-o", str(tmp_path / "b"), "--ups", "4"]) == 1  # 4 expected, 1 there
+
+
+def test_other_print_on_the_sheet_is_reported() -> None:
+    import numpy as np
+    from printinspect.ups import Up, uncovered_print
+    sheet = np.full((1000, 1600, 3), 255, np.uint8)
+    sheet[50:450, 50:650] = sheet[50:450, 800:1400] = 90
+    sheet[960:990] = 0  # colour bar
+    up = Up(1, 50, 50, 600, 400, 0, 1.0)
+    found = uncovered_print(sheet, [up])
+    assert len(found) == 1 and abs(found[0]["x"] - 800) < 10
+    assert uncovered_print(sheet, [up, Up(2, 800, 50, 600, 400, 0, 1.0)]) == []
+
+
+def test_up_with_too_few_features_is_lined_up_from_its_place() -> None:
+    import cv2
+    import numpy as np
+    from printinspect.align import align
+    ref = np.full((400, 600, 3), 255, np.uint8)
+    ref[20:380, 20:580] = (30, 110, 80)
+    ref[20:150, 20:200] = (230, 200, 40)
+    scan = cv2.rotate(np.roll(ref, (4, -3), axis=(0, 1)), cv2.ROTATE_180)  # the sheet search had it the wrong way up
+    al = align(ref, scan, rigid=True, guess=np.eye(3))
+    assert al.turned == 180
+    assert np.abs(al.warped[40:360, 40:560].astype(int) - ref[40:360, 40:560]).mean() < 3
+
+
+@pytest.fixture(scope="module")
 def outlined(tmp_path_factory) -> Path:
     """Like a real prepress page: a table above the carton, a dieline, text as shapes (no text layer),
     and a sheet of 4 upside-down ups where up 2 has a hickey and every up has an unexpected code."""

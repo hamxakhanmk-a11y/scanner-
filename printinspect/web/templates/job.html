@@ -8,7 +8,7 @@
     <span class="badge badge-{{ job.status }} badge-lg">{{ job.status }}</span>
     <div>
       <h1>{{ job.name }}</h1>
-      <p class="muted small">{{ job.created_at | when }} · {{ job.display_mode }} mode</p>
+      <p class="muted small">{{ job.created_at | when }} · {{ job.display_mode }} mode{% if result and result.sheet %} · sheet with {{ result.sheet.found_ups }} up{{ "" if result.sheet.found_ups == 1 else "s" }}{% endif %}</p>
     </div>
   </div>
   <dl class="facts">
@@ -25,7 +25,7 @@
   <div class="spinner" aria-hidden="true"></div>
   <div>
     <h2>{{ "Waiting in queue…" if job.status == "queued" else "Inspecting…" }}</h2>
-    <p class="muted">Aligning the scan to the design and comparing. A single carton takes a few seconds; a full sheet up to a minute. This page updates by itself.</p>
+    <p class="muted">Aligning the scan to the design and comparing. A single carton takes a few seconds; a full sheet one to a few minutes. This page updates by itself.</p>
   </div>
 </section>
 
@@ -41,6 +41,13 @@
   <section class="card">
     <h2>Scan resolution taken from the file</h2>
     <p>{{ result.dpi_from_file.chosen }} DPI was chosen, but the scan file says it was scanned at {{ result.dpi_from_file.used }} DPI, so {{ result.dpi_from_file.used }} was used.</p>
+  </section>
+  {% endif %}
+  {% if result.dpi_measured %}
+  <section class="card">
+    <h2>Scan resolution corrected</h2>
+    <p>The size of the design on the scan means it was scanned at {{ result.dpi_measured.used }} DPI, not {{ result.dpi_measured.chosen }}, so {{ result.dpi_measured.used }} was used.</p>
+    {% if result.dpi_measured.used < 250 %}<p><strong>That is too coarse for small text:</strong> expect false flags on it, and small errors can be missed. Scan the sheet at 300 DPI or more.</p>{% endif %}
   </section>
   {% endif %}
   {% if result.sheet and result.sheet.layout_mismatch %}
@@ -69,6 +76,9 @@
     <h2>Ups on the sheet</h2>
     {% if result.sheet.problems %}
     <div class="card error"><strong>Sheet problem:</strong> {{ result.sheet.problems | join("; ") }}</div>
+    {% endif %}
+    {% if result.sheet.unrecognised %}
+    <div class="card error"><strong>Not checked:</strong> {{ result.sheet.unrecognised | length }} printed area{{ "" if result.sheet.unrecognised | length == 1 else "s" }} as large as an up {{ "doesn't" if result.sheet.unrecognised | length == 1 else "don't" }} match the design (orange "?" in the sheet overview). Another job on the same sheet is fine; otherwise check {{ "it" if result.sheet.unrecognised | length == 1 else "them" }} by eye.</div>
     {% endif %}
     <p class="muted small">Found {{ result.sheet.found_ups }} up{{ "" if result.sheet.found_ups == 1 else "s" }}{% if result.sheet.expected_ups %} (expected {{ result.sheet.expected_ups }}){% endif %}, numbered row by row from the top left.</p>
     <table class="jobs">

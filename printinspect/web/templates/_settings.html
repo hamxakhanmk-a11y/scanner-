@@ -12,16 +12,9 @@
   </label>
 </fieldset>
 <fieldset class="mode">
-  <legend>What was scanned</legend>
-  <label class="choice">
-    <input type="radio" name="layout" value="single" {% if not s or not s.sheet %}checked{% endif %}>
-    <span><strong>One carton</strong><br><span class="muted small">The scan shows a single up.</span></span>
-  </label>
-  <label class="choice">
-    <input type="radio" name="layout" value="sheet" {% if s and s.sheet %}checked{% endif %}>
-    <span><strong>Full sheet</strong><br><span class="muted small">Finds every up of the design on the sheet (any orientation) and checks each one.</span></span>
-  </label>
-  <label>Ups on the sheet <span class="muted">(optional, recommended)</span>
+  <legend>Ups on the sheet</legend>
+  <p class="muted small mode-note">Every up on the sheet is found by itself, whichever way it faces, and each one is checked against the design.</p>
+  <label>How many ups should there be? <span class="muted">(optional, recommended)</span>
     <input type="number" name="ups" min="1" max="500" placeholder="e.g. 12"
            value="{{ s.ups if s and s.ups is not none else '' }}">
   </label>
@@ -48,5 +41,5 @@
              value="{{ s.min_area if s and s.min_area is not none else '' }}">
     </label>
   </div>
-  <p class="muted small">Scan DPI must match the scanner setting. 600 DPI is recommended for small text (5–6 pt): it reliably catches defects down to 0.12 mm, 300 DPI down to 0.2 mm. Higher threshold or min. size = fewer, more certain flags (whole-image check only; the text check is not affected).</p>
+  <p class="muted small">The scan's real DPI is measured from the design, so a wrong setting here is corrected. 600 DPI is recommended for small text (5–6 pt): it reliably catches defects down to 0.12 mm, 300 DPI down to 0.2 mm. Higher threshold or min. size = fewer, more certain flags (whole-image check only; the text check is not affected).</p>
 </details>

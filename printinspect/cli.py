@@ -24,7 +24,7 @@ from .metrics import RunMetrics
 from .photo import flatten_illumination, substrate_mask
 from .report import render_heatmap, save_preview, save_region_crops, save_sheet_overview, write_json
 from .text import RefRenderer, TextParams, blocks_from_design, check_sheet, check_text, extra_print, extract_words
-from .ups import carton_mask, crop_up, find_ups
+from .ups import Up, carton_mask, crop_up, find_ups, straighten, survey, uncovered_print
 
 log = logging.getLogger("printinspect")
 
@@ -45,6 +45,8 @@ BLOCK_SEARCH_PX = 36  # how far (px at 300 DPI, ~3 mm) a text block is searched 
 WIDE_SEARCH_PX = 142  # ~12 mm: how far a section may sit when the design file is laid out unlike the plates
 SCANNER_DEFAULTS = {"tolerance": 2, "threshold": 30.0}
 DIGITAL_DEFAULTS = {"tolerance": 1, "blur": 0.7, "threshold": 4.0}
+STANDARD_DPI = (150, 200, 240, 300, 400, 600, 800, 1200)
+MIN_UP_SCORE = 0.45  # match with the design from which an up counts when deciding by itself that a scan is a sheet
 _FLAGS = {"threshold": "--threshold", "tolerance": "--tolerance", "blur": "--blur", "min_area": "--min-area", "group": "--group"}
 
 
@@ -82,9 +84,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="handheld phone photo: implies --local-align --substrate-mask --flatten and "
                         "wider defaults (tolerance 10, blur 3, min-area 150, group 20)")
     p.add_argument("--sheet", action="store_true",
-                   help="the scan is a full sheet with several ups of the design: find and check each one")
+                   help="treat the scan as a full sheet even if only one up is found (default: decided by "
+                        "itself; every up that is found is checked)")
+    p.add_argument("--single", action="store_true", help="the scan is one up: don't look for others")
     p.add_argument("--ups", type=int, default=None,
-                   help="with --sheet: how many ups the sheet should have (a different count fails the sheet)")
+                   help="how many ups the sheet should have (a different count fails the sheet)")
     p.add_argument("--expected", type=Path, default=None,
                    help="JSON list of areas (x_mm, y_mm, w_mm, h_mm on the design page) where a difference is "
                         "intended: they are not checked, and are listed in the result")
@@ -174,6 +178,16 @@ def run(args: argparse.Namespace, argv_override: list[str] | None = None) -> int
             scan = load_any(args.scan, args.dpi, args.scan_page, supersample=4 if digital else 1)
         log.info("reference %dx%d, scan %dx%d", ref.shape[1], ref.shape[0], scan.shape[1], scan.shape[0])
 
+        ups: list[Up] = []
+        located = None  # the carton on the design page, as used to find the ups
+        if not args.single:
+            with m.stage("find_ups"):
+                ref, scan, located, ups = _find_layout(ref, scan, args, digital, result)
+        is_sheet = args.sheet or len(ups) > 1 or (args.ups or 0) > 1
+        if is_sheet and not ups:
+            raise ValueError("no copy of the design found on the sheet (wrong design, or not a full-sheet scan?)")
+        result["layout"] = "sheet" if is_sheet else "single"
+
         ignore = None
         if args.ignore_mask:
             ignore = imread(args.ignore_mask, cv2.IMREAD_GRAYSCALE)
@@ -184,28 +198,35 @@ def run(args: argparse.Namespace, argv_override: list[str] | None = None) -> int
             ignore = np.where(ignore > 127, 255, 0).astype(np.uint8)
 
         expected = _load_expected(args.expected, ref.shape[:2], args.dpi)
-        args.expected_mask = expected[1]
+        args.skip_text = expected[1]  # words centred here are not checked
         if expected[0]:
             result["expected_areas"] = expected[0]
             ignore = expected[1] if ignore is None else cv2.bitwise_or(ignore, expected[1])
             log.info("%d area(s) marked as expected: not checked", len(expected[0]))
         # Design pages carry tables and white space around the carton, and a dieline that is
         # never printed: compare only the carton itself, and report what was left out.
+        # On a sheet, what lies around the carton belongs to its neighbours, whatever the design's format.
         carton = None
-        if args.reference.suffix.lower() == ".pdf" and not digital and not args.photo:
-            carton = carton_mask(ref)
-            if carton is not None:
-                outside = cv2.bitwise_not(carton)
+        if is_sheet or (is_pdf(args.reference) and not digital and not args.photo):
+            area = located if located is not None else carton_mask(ref)
+            if not digital and not args.photo:
+                carton = area
+            if area is not None:
+                outside = cv2.bitwise_not(area)
+                if carton is None:  # the cut edge itself, where the design meets the neighbouring up
+                    outside = cv2.dilate(outside, np.ones((2 * args.border + 1,) * 2, np.uint8))
                 ignore = outside if ignore is None else cv2.bitwise_or(ignore, outside)
-                die = dieline_mask(args.reference, ref.shape[:2], args.dpi, args.page)
+                args.skip_text = outside if args.skip_text is None else cv2.bitwise_or(args.skip_text, outside)
+            if carton is not None:
+                die = dieline_mask(args.reference, ref.shape[:2], args.dpi, args.page) if is_pdf(args.reference) else None
                 if die is not None:
                     ignore = cv2.bitwise_or(ignore, die)
                 result["design_area"] = {"carton_share": round(cv2.countNonZero(carton) / carton.size, 3),
                                          "dieline_ignored": die is not None}
                 log.info("design: carton is %.0f%% of the page; rest ignored; dieline %s",
                          100 * cv2.countNonZero(carton) / carton.size, "ignored" if die is not None else "not found")
-        if args.sheet:
-            status = _inspect_sheet(ref, scan, ignore, args, params, out_dir, m, result, carton)
+        if is_sheet:
+            status = _inspect_sheet(ref, scan, ups, ignore, args, params, out_dir, m, result, carton, located)
         else:
             part = _inspect_one(ref, scan, ignore, args, params, out_dir, m, ref_mask=carton)
             del scan
@@ -228,6 +249,40 @@ def run(args: argparse.Namespace, argv_override: list[str] | None = None) -> int
     return code
 
 
+def _find_layout(ref: np.ndarray, scan: np.ndarray, args: argparse.Namespace, digital: bool, result: dict
+                 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, list[Up]]:
+    """Look at the scan like a person would: how large is the design on it, how many copies are there, which
+    way does each one face? Returns (design at the scan's scale, scan, carton mask, ups).
+
+    A single up is left exactly as scanned (its alignment handles any direction)."""
+    mask = carton_mask(ref)
+    sv = None if digital else survey(ref, scan, mask)  # PDFs have their true size
+    fitted, fitted_mask, dpi, sheet = ref, mask, args.dpi, scan
+    if sv is not None and abs(sv.scale - 1) > 0.03:
+        dpi = args.dpi * sv.scale
+        dpi = next((d for d in STANDARD_DPI if abs(d - dpi) <= 0.02 * d), round(dpi))
+        if args.reference.suffix.lower() == ".pdf":
+            fitted = load_any(args.reference, dpi, args.page)
+        else:
+            f = dpi / args.dpi
+            fitted = cv2.resize(ref, None, fx=f, fy=f, interpolation=cv2.INTER_AREA if f < 1 else cv2.INTER_CUBIC)
+        fitted_mask = carton_mask(fitted)
+    if sv is not None and abs(sv.tilt) > 1.5:
+        sheet = straighten(scan, sv.tilt)
+    ups = find_ups(fitted, sheet, fitted_mask)
+    if not args.sheet:
+        ups = [u for u in ups if u.score >= MIN_UP_SCORE] if len(ups) > 1 else ups
+    several = args.sheet or len(ups) > 1
+    if not several:
+        sheet = scan
+    if dpi != args.dpi and (several or not args.photo):  # one up in a photo: its own tolerances assume the chosen DPI
+        log.warning("the design's size on the scan means %d DPI, not %d: using %d", dpi, args.dpi, dpi)
+        result["dpi_measured"] = {"chosen": args.dpi, "used": dpi}
+        args.dpi = result["dpi"] = dpi
+        ref, mask = fitted, fitted_mask
+    return ref, sheet, mask, ups
+
+
 def _file_dpi(path: Path) -> int | None:
     """The resolution stored in a TIFF/PNG/JPEG scan, if it is a believable scanner setting."""
     try:
@@ -248,21 +303,27 @@ def main(argv: list[str] | None = None) -> int:
 
 def _inspect_one(ref: np.ndarray, scan: np.ndarray, ignore: np.ndarray | None, args: argparse.Namespace,
                  params: DiffParams, out_dir: Path, m: RunMetrics, prefix: str = "", label: str = "",
-                 ref_mask: np.ndarray | None = None, sheet_text: bool = False) -> dict:
+                 ref_mask: np.ndarray | None = None, sheet_text: bool = False,
+                 guess: np.ndarray | None = None, area: np.ndarray | None = None) -> dict:
     """Align one up to the design and run the whole-image diff + text check on it.
 
     Writes <prefix>heatmap.png / <prefix>heatmap_preview.jpg / crops/<prefix>*.jpg and
-    returns this up's part of result.json (status, alignment, regions, text)."""
+    returns this up's part of result.json (status, alignment, regions, text).
+    guess, area: for an up on a sheet, its rough place in the crop and the carton on the design page."""
     out: dict = {}
     with m.stage(f"{prefix}align"):
         ref_sub = substrate_mask(ref) if (args.substrate_mask or args.flatten) else None
+        if ref_sub is not None and area is not None:
+            ref_sub = cv2.bitwise_and(ref_sub, area)
         al = align(ref, scan, use_ecc=not args.no_ecc, use_local=args.local_align,
-                   ref_mask=ref_sub if ref_sub is not None else ref_mask, rigid=ref_mask is not None)
+                   ref_mask=ref_sub if ref_sub is not None else ref_mask if ref_mask is not None else area,
+                   rigid=ref_mask is not None, guess=guess)
     out["alignment"] = {
         "homography": np.round(al.homography, 6).tolist(),
         "coarse_inliers": al.coarse_inliers,
         "ecc_correlation": al.ecc_score,
         "local_max_px": al.local_max_px,
+        "turned": al.turned,
     }
 
     ref_cmp, scan_cmp, valid = ref, al.warped, al.valid_mask
@@ -283,13 +344,14 @@ def _inspect_one(ref: np.ndarray, scan: np.ndarray, ignore: np.ndarray | None, a
     # checked one by one wherever they are printed, so the whole-image diff only has to find
     # gross changes elsewhere: it skips the blocks' search areas and tolerates moved edges.
     words, n_live = [], 0
-    if args.reference.suffix.lower() == ".pdf" and not args.no_text:
-        words = extract_words(args.reference, args.page)
-        if args.expected_mask is not None:  # e.g. a proof date on the design that is never printed
+    if (args.reference.suffix.lower() == ".pdf" or sheet_text) and not args.no_text:
+        words = extract_words(args.reference, args.page) if args.reference.suffix.lower() == ".pdf" else []
+        skip = args.skip_text
+        if skip is not None:  # e.g. a proof date on the design that is never printed, or the page's colour table
             s_ = args.dpi / 72.0
-            words = [w for w in words if not args.expected_mask[
-                min(args.expected_mask.shape[0] - 1, round((w.bbox[1] + w.bbox[3]) / 2 * s_)),
-                min(args.expected_mask.shape[1] - 1, round((w.bbox[0] + w.bbox[2]) / 2 * s_))]]
+            words = [w for w in words if not skip[
+                min(skip.shape[0] - 1, max(0, round((w.bbox[1] + w.bbox[3]) / 2 * s_))),
+                min(skip.shape[1] - 1, max(0, round((w.bbox[0] + w.bbox[2]) / 2 * s_)))]]
         n_live = len(words)
         if ref_mask is not None:
             words = words + blocks_from_design(ref, ref_mask, ignore, args.dpi, words)
@@ -396,8 +458,9 @@ def _common_regions(regions: list[dict], ups: list[dict], dpi: int) -> list[dict
 
 
 def _sheet_extra_print(ref: np.ndarray, pending: list, ignore: np.ndarray | None, carton: np.ndarray,
-                       args: argparse.Namespace, out_dir: Path, text: dict) -> None:
-    """Printing the design doesn't have. Found on most ups = reported once, as "every up"."""
+                       args: argparse.Namespace, out_dir: Path, text: dict, everywhere: bool = True) -> None:
+    """Printing the design doesn't have. Found on most ups = reported once, as "every up"
+    (everywhere=False: this is one up checked on its own)."""
     found_at = text.pop("_found_at", {})
     found = [extra_print(ref, p[2], carton, ignore, args.dpi, BLOCK_SEARCH_PX, found_at.get(ui))
              for ui, p in enumerate(pending)]
@@ -408,7 +471,7 @@ def _sheet_extra_print(ref: np.ndarray, pending: list, ignore: np.ndarray | None
     for ui, (up, entry, warped, _) in enumerate(pending):
         for n, f in enumerate(found[ui], 1):
             f.kind, msg = "extra print", "Printing where the design has nothing"
-            if 2 * sum(any(same(f, g) for g in fl) for fl in found) >= len(pending):
+            if everywhere and 2 * sum(any(same(f, g) for g in fl) for fl in found) >= len(pending):
                 if not any(same(f, c) for c in common):
                     common.append(f)
                     f.id = len(common)
@@ -427,19 +490,23 @@ def _sheet_extra_print(ref: np.ndarray, pending: list, ignore: np.ndarray | None
 
 
 def _sheet_text(ref: np.ndarray, pending: list, words: list, n_live: int, ignore: np.ndarray | None,
-                args: argparse.Namespace, out_dir: Path, text: dict, sheet_info: dict) -> None:
-    """Ups against each other, then the design against the sheet's combined print."""
+                args: argparse.Namespace, out_dir: Path, text: dict, sheet_info: dict,
+                everywhere: bool = True) -> None:
+    """Ups against each other, then the design against the sheet's combined print.
+    everywhere=False: `pending` is one up checked on its own, so its flags are that up's."""
     mass = SHEET_TEXT_MASS if args.text_mass is None else args.text_mass
     tp = TextParams(min_mass=mass, min_excess=args.text_excess, tolerance_px=args.text_tol,
                     search_px=BLOCK_SEARCH_PX)
-    photos = photo_mask(args.reference, ref.shape[:2], args.dpi, args.page)
+    is_pdf = args.reference.suffix.lower() == ".pdf"
+    photos = photo_mask(args.reference, ref.shape[:2], args.dpi, args.page) if is_pdf else None
     sc = check_sheet(ref, [p[2] for p in pending], [p[3] for p in pending], words, args.dpi, tp, ignore,
                      up_mass=args.up_mass, photos=photos, wide_px=WIDE_SEARCH_PX)
     text["_found_at"] = sc.found_at
     text["words"], text["live_words"] = len(words), n_live
-    text["moved"] = sc.moved
+    text["moved"] = text.get("moved", []) + sc.moved
     text["pictures_coarse"] = photos is not None
-    text["ups_compared"] = len(pending)
+    if everywhere:
+        text["ups_compared"] = len(pending)
     for ui, (up, entry, warped, _) in enumerate(pending):
         flags = sc.up_flags.get(ui, [])
         if args.save_crops:
@@ -452,19 +519,23 @@ def _sheet_text(ref: np.ndarray, pending: list, words: list, n_live: int, ignore
             entry["region_count"] = (entry["region_count"] or 0) + len(flags)
     # Search little: the combined print is already placed where the design has each block.
     near = TextParams(min_mass=mass, min_excess=args.text_excess, tolerance_px=args.text_tol)
-    with_render = RefRenderer(args.reference, args.page, args.dpi)
+    with_render = RefRenderer(args.reference, args.page, args.dpi) if is_pdf else None
     try:
         tr = check_text(ref, None, None, words, args.dpi, near, with_render, ignore, sc.combined, photos)
     finally:
-        with_render.close()
+        if with_render is not None:
+            with_render.close()
     text["unchecked"] += tr.unchecked
+    own = None if everywhere else pending[0][0].index
+    crops = "all_text" if own is None else f"up{own}_text"
     if args.save_crops:  # show a real up, not the combined print
-        save_region_crops(out_dir / "crops", ref, pending[len(pending) // 2][2], tr.flags, prefix="all_text",
+        save_region_crops(out_dir / "crops", ref, pending[len(pending) // 2][2], tr.flags, prefix=crops,
                           printed_at={b: (dx, dy) for b, (_, _, _, _, dx, dy) in
                                       sc.block_at.get(len(pending) // 2, {}).items()})
-    text["flags"] += [f.to_dict() | {"message": f.message + " (on every up)", "up": 0, "label": f"All ups · T{f.id}",
-                                     "crop": f"crops/all_text_{f.id}.jpg"} for f in tr.flags]
-    sheet_info["design_vs_print_flags"] = len(tr.flags)
+    text["flags"] += [f.to_dict() | {"message": f.message + (" (on every up)" if own is None else ""), "up": own or 0,
+                                     "label": ("All ups" if own is None else f"Up {own}") + f" · T{f.id}",
+                                     "crop": f"crops/{crops}_{f.id}.jpg"} for f in tr.flags]
+    sheet_info["design_vs_print_flags"] = sheet_info.get("design_vs_print_flags", 0) + len(tr.flags)
     # Much of the design not found at all: the file is laid out differently from the print (an
     # approval drawing with the panels in another order or spacing), so the flags mean little.
     missing = sum(f.kind == "word mismatch" for f in tr.flags)
@@ -474,14 +545,14 @@ def _sheet_text(ref: np.ndarray, pending: list, words: list, n_live: int, ignore
                     missing, len(words))
 
 
-def _inspect_sheet(ref: np.ndarray, sheet: np.ndarray, ignore: np.ndarray | None, args: argparse.Namespace,
+def _inspect_sheet(ref: np.ndarray, sheet: np.ndarray, ups: list[Up], ignore: np.ndarray | None, args: argparse.Namespace,
                    params: DiffParams, out_dir: Path, m: RunMetrics, result: dict,
-                   carton: np.ndarray | None = None) -> str:
-    """Find every up on the sheet and inspect each one; fills result, returns the sheet status."""
-    with m.stage("find_ups"):
-        ups = find_ups(ref, sheet, carton)
-    if not ups:
-        raise ValueError("no copy of the design found on the sheet (wrong design, or not a full-sheet scan?)")
+                   carton: np.ndarray | None = None, located: np.ndarray | None = None) -> str:
+    """Inspect each up that was found on the sheet; fills result, returns the sheet status."""
+    ox = oy = 0  # the part of the design page that was looked for on the sheet
+    if located is not None:
+        ys, xs = np.nonzero(located)
+        ox, oy = int(xs.min()), int(ys.min())
     sheet_info: dict = {"expected_ups": args.ups, "found_ups": len(ups), "ups": []}
     regions: list[dict] = []
     text: dict = {"words": 0, "flagged": 0, "unchecked": [], "flags": []}
@@ -492,15 +563,18 @@ def _inspect_sheet(ref: np.ndarray, sheet: np.ndarray, ignore: np.ndarray | None
         prefix, label = f"up{up.index}_", f"Up {up.index} · "
         entry = up.to_dict()
         try:
-            part = _inspect_one(ref, crop_up(sheet, up, min_margin=round(WIDE_SEARCH_PX * args.dpi / 300)), ignore, args, params, out_dir, m, prefix, label, carton,
-                                sheet_text=carton is not None and not args.no_text)
+            crop, (cx, cy) = crop_up(sheet, up, min_margin=round(WIDE_SEARCH_PX * args.dpi / 300))
+            part = _inspect_one(ref, crop, ignore, args, params, out_dir, m, prefix, label, carton,
+                                sheet_text=carton is not None and not args.no_text,
+                                guess=np.float64([[1, 0, ox - cx], [0, 1, oy - cy], [0, 0, 1]]), area=located)
         except AlignmentError as e:  # this up can't be checked: the sheet fails, the others still run
             log.error("up %d: %s", up.index, e)
             entry.update(status="error", error=str(e), region_count=None)
             sheet_info["ups"].append(entry)
             continue
         entry.update(status=part["status"], region_count=part["region_count"],
-                     heatmap=f"{prefix}heatmap_preview.jpg", alignment=part["alignment"])
+                     heatmap=f"{prefix}heatmap_preview.jpg", alignment=part["alignment"],
+                     rotation=(up.rotation + part["alignment"]["turned"]) % 360)
         if "_warped" in part:
             pending.append((up, entry, part.pop("_warped"), part.pop("_valid")))
             sheet_words, sheet_live = part.pop("_words"), part.pop("_live")
@@ -517,16 +591,20 @@ def _inspect_sheet(ref: np.ndarray, sheet: np.ndarray, ignore: np.ndarray | None
                 text["warning"] = tp["warning"]
     if pending and sheet_words:
         with m.stage("sheet_text"):
-            _sheet_text(ref, pending, sheet_words, sheet_live, ignore, args, out_dir, text, sheet_info)
-            found_at = text.get("_found_at", {})
-            _sheet_extra_print(ref, pending, ignore, carton, args, out_dir, text)
+            # With two ups there is no majority to say which one is odd, so each is held against the design alone.
+            groups = [pending] if len(pending) >= 3 else [[p] for p in pending]
+            found_at = {}
+            for group in groups:
+                shared = len(pending) >= 3
+                _sheet_text(ref, group, sheet_words, sheet_live, ignore, args, out_dir, text, sheet_info, shared)
+                found_at.update({group[ui][0].index: boxes for ui, boxes in text.get("_found_at", {}).items()})
+                _sheet_extra_print(ref, group, ignore, carton, args, out_dir, text, shared)
         # The whole-image diff skips only the area around each block's design position: design content
         # printed further away (found there by the block check, which compares its content) is not new.
-        index_of = {p[0].index: ui for ui, p in enumerate(pending)}
 
         def at_found_block(r: dict) -> bool:
             cx, cy = r["x"] + r["w"] / 2, r["y"] + r["h"] / 2
-            boxes = found_at.get(index_of.get(r["up"], -1), [])
+            boxes = found_at.get(r["up"], [])
             return any(x0 + dx <= cx <= x1 + dx and y0 + dy <= cy <= y1 + dy for x0, y0, x1, y1, dx, dy in boxes)
         regions = [r for r in regions if not at_found_block(r)]
     elif pending:
@@ -546,11 +624,14 @@ def _inspect_sheet(ref: np.ndarray, sheet: np.ndarray, ignore: np.ndarray | None
     if bad:
         problems.append("could not align up " + ", ".join(map(str, bad)))
     sheet_info["problems"] = problems
+    sheet_info["unrecognised"] = [] if args.photo else uncovered_print(sheet, ups)  # a photo shows the table too
+    if sheet_info["unrecognised"]:
+        log.warning("%d printed area(s) as large as an up don't match the design", len(sheet_info["unrecognised"]))
     for pr in problems:
         log.error("sheet: %s", pr)
 
     with m.stage("render_sheet"):
-        save_sheet_overview(out_dir, sheet, sheet_info["ups"])
+        save_sheet_overview(out_dir, sheet, sheet_info["ups"], unrecognised=sheet_info["unrecognised"])
     result.update(sheet=sheet_info, regions=regions, text=text,
                   region_count=len(regions) + len(text["flags"]))
     status = "fail" if problems or regions or text["flags"] or any(u["status"] != "pass" for u in sheet_info["ups"]) \

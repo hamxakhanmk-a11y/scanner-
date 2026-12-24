@@ -61,7 +61,7 @@ class Job:
         both_pdf = all(n.lower().endswith(".pdf") for n in (self.ref_name, self.scan_name))
         if both_pdf:
             return "PDF vs PDF"
-        return "scanner, full sheet" if self.settings.get("sheet") else "scanner"
+        return "scanner"
 
 
 def _file_hash(path: Path) -> str:

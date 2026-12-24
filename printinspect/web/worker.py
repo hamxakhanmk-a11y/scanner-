@@ -35,10 +35,12 @@ def build_command(store: Store, job_id: str) -> list[str]:
         cmd += ["--expected", str(expected)]
     if s.get("mode") == "photo":
         cmd.append("--photo")
-    if s.get("sheet"):
+    if s.get("layout") == "single":
+        cmd.append("--single")
+    elif s.get("layout") == "sheet" or s.get("sheet"):  # "sheet": jobs queued by an older version
         cmd.append("--sheet")
-        if s.get("ups"):
-            cmd += ["--ups", str(s["ups"])]
+    if s.get("ups"):
+        cmd += ["--ups", str(s["ups"])]
     for key, flag in (("threshold", "--threshold"), ("min_area", "--min-area")):
         if s.get(key) is not None:
             cmd += [flag, str(s[key])]
