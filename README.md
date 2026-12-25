@@ -75,9 +75,18 @@ Options: `--text-mass` (default 0.4; lower = more sensitive), `--text-tol`, `--t
 
 ### Full sheets
 
-`--sheet` finds every up of the one-carton design on a full-sheet scan (any of the four
-orientations), checks each one, and draws a sheet overview. `--ups N` fails the sheet when a
-different number of ups is found. In the web app: **What was scanned → Full sheet**.
+Every scan is searched for copies of the one-carton design, facing any way. With more than one, each
+up is turned upright and checked, and a sheet overview is drawn. There is nothing to choose; `--ups N`
+fails the sheet when a different number of ups is found, `--sheet` / `--single` force the layout.
+
+- The design's real size on the scan is measured first (matching features vote for scale, direction and
+  position), so a wrong DPI setting is corrected instead of matching one bogus up facing the wrong way.
+- Works for PDF and image designs, scans, phone photos and imposed PDFs. On a sheet, whatever lies
+  outside the carton's outline belongs to its neighbours and is not compared.
+- An up is only accepted where the sheet search placed it, so its neighbour can't be compared instead.
+  Cartons with too little detail for feature matching are lined up from their place on the sheet.
+- Printed areas as large as an up that don't match the design are reported as not checked.
+- Phone photos of a whole sheet are too coarse for small text: every up is found, but expect false flags.
 
 ### Planted-defect benchmark
 
@@ -156,4 +165,4 @@ Benchmark on M3 (full 81 MP sheet in one pass, i.e. worse than the per-up target
   colour drift is milestone-later work (ΔE2000 vs. golden OK-sheet scan, step 8).
 - No ICC conversion yet; needs the press profile (open question).
 - Single global homography; local paper stretch (optical flow / mesh) not yet handled.
-- Not yet: pyvips tiled loading, up splitting, OCR, barcode verify, hot folder, operator review, Windows service.
+- Not yet: pyvips tiled loading, OCR, barcode verify, hot folder, operator review, Windows service.

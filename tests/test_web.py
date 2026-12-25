@@ -106,10 +106,11 @@ def test_sheet_job_shows_each_up(client: TestClient, samples: Path, tmp_path: Pa
     gap = np.full((good.shape[0], 40, 3), 255, np.uint8)
     imwrite(tmp_path / "sheet.png", cv2.cvtColor(make_sample.simulate_scan(np.hstack([good, gap, bad]), 5),
                                                   cv2.COLOR_RGB2BGR))
-    job_id = _submit(client, samples / "reference.pdf", tmp_path / "sheet.png", layout="sheet", ups="2")
+    job_id = _submit(client, samples / "reference.pdf", tmp_path / "sheet.png", dpi="600", ups="2")  # nothing says it is a sheet; wrong DPI
     _wait(client, job_id, timeout=240)
     page = client.get(f"/jobs/{job_id}").text
     assert "Ups on the sheet" in page and "Found 2 ups (expected 2)" in page
+    assert "it was scanned at 300 DPI, not 600" in page
     assert "Up 2 · T1" in page and "Up 1 · T" not in page
     assert client.get(f"/jobs/{job_id}/out/crops/up2_text_1.jpg").status_code == 200
 
